@@ -21,6 +21,20 @@ Video models like Veo 3, Sora 2, and Seedance 2.0 are getting good fast. The bot
 - Defaults to `gemini-4-hydrogen` (free tier); switch to Flash / Flash-Lite, or to paid Pro / Gemini 4 Carbon models
 - One-click handoff to [Seegen.ai](https://seegen.ai) to actually render the video, or copy the prompt anywhere
 
+## Adding reels and keeping your work
+
+- **Paste anywhere:** copy a TikTok/Instagram link and press Ctrl+V anywhere on the page (or paste a list in
+  *Reel links*). **Drop anywhere:** video files, or a reel link dragged from another tab.
+- **Browser button** (`extension/` folder): an *Add to Video to Prompt* button on every TikTok/Instagram reel,
+  a toolbar button, and a right-click option on reel links. Install it in Chrome, Edge or Brave:
+  `chrome://extensions` → turn on *Developer mode* → *Load unpacked* → choose the `extension` folder. Links are
+  added to the open app without reloading it (a running batch keeps going); if the app isn't open, it's opened in
+  a background tab. No-install alternative: the bookmark button in the app's *Browser button* dialog, or open
+  `http://localhost:3000/?add=<reel link>`.
+- **Saved session:** the queue, results, reel details, on-screen text and the videos themselves are saved in the
+  browser (IndexedDB). Reloading, closing the tab or restarting the PC loses nothing; videos that were mid-run come
+  back as *Stopped* and continue with *Generate*. *Clear* removes everything.
+
 ## TikTok & Instagram links (free, with yt-dlp)
 
 Paste TikTok / Instagram reel links (one or many) in the **Paste links** tab. Each reel is downloaded on your

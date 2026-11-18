@@ -9,6 +9,10 @@ import {
   Check,
   ChevronDown,
   Circle,
+  ClipboardPaste,
+  HardDriveDownload,
+  MousePointerClick,
+  Search,
   Clock,
   Copy,
   Download,
@@ -79,7 +83,9 @@ import {
   type OnScreenSegment,
   type ReelInfo,
 } from "../lib/reel-format";
+import { deleteFiles, getValue, loadFile, requestPersistence, saveFile, setValue } from "../lib/persist";
 import { ApiKeyDialog } from "./ApiKeyDialog";
+import { BrowserButtonDialog } from "./BrowserButtonDialog";
 
 const SEEGEN_BASE = "https://seegen.ai/app";
 const UTM_PARAMS = {
@@ -207,6 +213,19 @@ interface QueueItem {
   /** Text shown on screen, read with local OCR. */
   onScreen?: OnScreenSegment[];
 }
+
+/** What is saved between sessions: everything except the File object and its preview URL. */
+type SavedItem = Omit<QueueItem, "file" | "previewUrl"> & { hasFile: boolean };
+interface SavedUi {
+  inputMode?: "files" | "links";
+  linkText?: string;
+}
+interface Toast {
+  id: string;
+  text: string;
+  action?: { label: string; run: () => void };
+}
+type Filter = "all" | "running" | "waiting" | "done" | "failed";
 
 type SideTaskName = "account" | "ocr";
 interface SideTask {
@@ -384,8 +403,16 @@ export function VideoToPromptApp() {
   const [notice, setNotice] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [copiedAll, setCopiedAll] = useState(false);
-  const [inputMode, setInputMode] = useState<"files" | "links">("files");
+  const [inputMode, setInputMode] = useState<"files" | "links">("links");
   const [linkText, setLinkText] = useState("");
+  /** True once the saved session has been loaded (saving starts only after that). */
+  const [sessionLoaded, setSessionLoaded] = useState(false);
+  const savedFilesRef = useRef(new Set<string>());
+  const [toasts, setToasts] = useState<Toast[]>([]);
+  const [dragging, setDragging] = useState(false);
+  const [filter, setFilter] = useState<Filter>("all");
+  const [browserButtonOpen, setBrowserButtonOpen] = useState(false);
+  const [search, setSearch] = useState("");
   const abortRef = useRef<AbortController | null>(null);
   const runningRef = useRef(false);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -406,6 +433,88 @@ export function VideoToPromptApp() {
     setAutoSwitch(loadAutoSwitch());
     setHydrated(true);
   }, []);
+
+  const toast = useCallback((text: string, action?: Toast["action"]) => {
+    const id = crypto.randomUUID();
+    setToasts((t) => [...t.slice(-3), { id, text, action }]);
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), action ? 7000 : 3500);
+  }, []);
+
+  // ----- saved session: restore on load, save on every change -----
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      void requestPersistence();
+      const [saved, ui] = await Promise.all([getValue<SavedItem[]>("queue"), getValue<SavedUi>("ui")]);
+      if (cancelled) return;
+      if (ui) {
+        setInputMode(ui.inputMode ?? "links");
+        setLinkText(ui.linkText ?? "");
+      }
+      if (saved?.length) {
+        const restored: QueueItem[] = [];
+        for (const s of saved) {
+          const file = s.hasFile ? await loadFile(s.id) : undefined;
+          if (file) savedFilesRef.current.add(s.id);
+          const { hasFile: _hasFile, ...rest } = s;
+          void _hasFile;
+          const interrupted = s.status === "running";
+          const lostFile = !file && !s.link && s.status !== "done";
+          restored.push({
+            ...rest,
+            file,
+            previewUrl: file ? URL.createObjectURL(file) : undefined,
+            retry: undefined,
+            status: interrupted ? "stopped" : lostFile ? "failed" : s.status,
+            error: lostFile ? "The video wasn't saved (browser storage full). Add it again to process it." : s.error,
+          });
+        }
+        if (cancelled) return;
+        // Keep anything added while loading (e.g. a link from the browser button).
+        mutate((prev) => [...restored, ...prev.filter((p) => !restored.some((r) => r.id === p.id))]);
+        const done = restored.filter((r) => r.status === "done").length;
+        const unfinished = restored.filter((r) => r.status === "stopped" || r.status === "queued").length;
+        toast(
+          `Session restored: ${restored.length} video${restored.length === 1 ? "" : "s"}, ${done} done${
+            unfinished ? `, ${unfinished} still to do` : ""
+          }.`,
+        );
+      }
+      setSessionLoaded(true);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [mutate, toast]);
+
+  useEffect(() => {
+    if (!sessionLoaded) return;
+    const t = setTimeout(() => {
+      void setValue(
+        "queue",
+        items.map(({ file, previewUrl: _p, ...rest }): SavedItem => {
+          void _p;
+          return { ...rest, hasFile: !!file };
+        }),
+      );
+      for (const it of items) {
+        if (it.file && !savedFilesRef.current.has(it.id)) {
+          savedFilesRef.current.add(it.id);
+          void saveFile(it.id, it.file).then((ok) => {
+            if (!ok) savedFilesRef.current.delete(it.id);
+          });
+        }
+      }
+    }, 400);
+    return () => clearTimeout(t);
+  }, [items, sessionLoaded]);
+
+  useEffect(() => {
+    if (!sessionLoaded) return;
+    const t = setTimeout(() => void setValue("ui", { inputMode, linkText } satisfies SavedUi), 400);
+    return () => clearTimeout(t);
+  }, [inputMode, linkText, sessionLoaded]);
 
   // Live clock for elapsed times and retry countdowns.
   useEffect(() => {
@@ -461,15 +570,19 @@ export function VideoToPromptApp() {
         });
       }
       added.sort((a, b) => a.name.localeCompare(b.name));
-      if (added.length) mutate((prev) => [...prev, ...added]);
+      if (added.length) {
+        mutate((prev) => [...prev, ...added]);
+        toast(`Added ${added.length} video${added.length === 1 ? "" : "s"}.`);
+      }
       setNotice(skipped.length ? `Skipped ${skipped.length}: ${skipped.join(", ")}` : null);
       if (inputRef.current) inputRef.current.value = "";
     },
-    [mutate],
+    [mutate, toast],
   );
 
+  /** Adds TikTok / Instagram links; returns how many were new. `from` names where they came from, for the toast. */
   const addLinks = useCallback(
-    (text: string) => {
+    (text: string, from?: string): number => {
       const { links, skipped } = extractLinks(text);
       const existing = new Set(itemsRef.current.map((it) => it.link).filter(Boolean));
       const fresh = links.filter((l) => !existing.has(l));
@@ -489,12 +602,19 @@ export function VideoToPromptApp() {
         const one = skipped.length === 1;
         notes.push(`Skipped ${skipped.length} link${one ? " that isn't" : "s that aren't"} TikTok or Instagram: ${skipped.join(", ")}`);
       }
-      if (links.length - fresh.length) notes.push(`${links.length - fresh.length} already in the list.`);
-      if (!links.length && !skipped.length) notes.push("No links found — paste TikTok or Instagram links, one per line.");
+      if (!links.length && !skipped.length) notes.push("No links found. Paste TikTok or Instagram links, one per line.");
       setNotice(notes.length ? notes.join(" ") : null);
-      if (added.length) setLinkText("");
+      if (added.length) {
+        if (!from) setLinkText("");
+        const what = `${added.length} link${added.length === 1 ? "" : "s"}`;
+        if (runningRef.current) toast(`Added ${what}${from ? ` from ${from}` : ""}. They'll run after the current videos.`);
+        else toast(`Added ${what}${from ? ` from ${from}` : ""}.`, { label: "Generate now", run: () => startRef.current() });
+      } else if (links.length) {
+        toast(links.length === 1 ? "That link is already in the list." : "Those links are already in the list.");
+      }
+      return added.length;
     },
-    [mutate],
+    [mutate, toast],
   );
 
   const removeItem = useCallback(
@@ -502,6 +622,8 @@ export function VideoToPromptApp() {
       const it = itemsRef.current.find((x) => x.id === id);
       if (!it || it.status === "running") return;
       if (it.previewUrl) URL.revokeObjectURL(it.previewUrl);
+      savedFilesRef.current.delete(id);
+      void deleteFiles([id]);
       mutate((prev) => prev.filter((x) => x.id !== id));
     },
     [mutate],
@@ -509,11 +631,18 @@ export function VideoToPromptApp() {
 
   const clearAll = useCallback(() => {
     if (runningRef.current) return;
+    const ids = itemsRef.current.map((it) => it.id);
     itemsRef.current.forEach((it) => it.previewUrl && URL.revokeObjectURL(it.previewUrl));
+    savedFilesRef.current.clear();
+    void deleteFiles(ids);
     mutate(() => []);
     setNotice(null);
     setRunStartedAt(null);
-  }, [mutate]);
+    toast(`Cleared ${ids.length} video${ids.length === 1 ? "" : "s"}.`);
+  }, [mutate, toast]);
+
+  // "Generate now" in a toast needs the latest startRunner, which is defined below.
+  const startRef = useRef<() => void>(() => {});
 
   // ----- runner: processes queued items one by one, picking up items queued mid-run -----
 
@@ -666,6 +795,90 @@ export function VideoToPromptApp() {
 
   const stop = useCallback(() => abortRef.current?.abort(), []);
 
+  useEffect(() => {
+    startRef.current = () => queueAndRun((it) => it.status === "stopped");
+  }, [queueAndRun]);
+
+  // ----- other ways to add: ?add= links, the browser extension, paste anywhere, drop anywhere -----
+
+  useEffect(() => {
+    if (!sessionLoaded) return;
+    // http://localhost:3000/?add=<reel link> (bookmarklet, or the extension when the app isn't open yet)
+    const params = new URLSearchParams(window.location.search);
+    const adds = params.getAll("add");
+    if (adds.length) {
+      addLinks(adds.join("\n"), "the browser button");
+      params.delete("add");
+      const rest = params.toString();
+      window.history.replaceState(null, "", window.location.pathname + (rest ? `?${rest}` : ""));
+    }
+    // The extension's helper script on this page forwards reel links with window.postMessage.
+    const onMessage = (e: MessageEvent) => {
+      if (e.source !== window || e.origin !== window.location.origin) return;
+      const d = e.data as { source?: string; type?: string; urls?: unknown; requestId?: string } | null;
+      if (d?.source !== "v2p-extension" || d.type !== "add-links" || !Array.isArray(d.urls)) return;
+      const added = addLinks(d.urls.filter((u): u is string => typeof u === "string").join("\n"), "the browser button");
+      window.postMessage({ source: "v2p-app", type: "added", requestId: d.requestId, added }, window.location.origin);
+    };
+    window.addEventListener("message", onMessage);
+    window.postMessage({ source: "v2p-app", type: "ready" }, window.location.origin);
+    return () => window.removeEventListener("message", onMessage);
+  }, [sessionLoaded, addLinks]);
+
+  useEffect(() => {
+    // Ctrl+V anywhere on the page (outside text fields): reel links or video files go straight into the queue.
+    const onPaste = (e: ClipboardEvent) => {
+      if ((e.target as HTMLElement | null)?.closest?.("input, textarea, [contenteditable='true']")) return;
+      const files = Array.from(e.clipboardData?.files ?? []).filter(isVideoFile);
+      if (files.length) {
+        e.preventDefault();
+        addFiles(files);
+        return;
+      }
+      const text = e.clipboardData?.getData("text") ?? "";
+      if (extractLinks(text).links.length) {
+        e.preventDefault();
+        addLinks(text, "the clipboard");
+      }
+    };
+    // Drop anywhere: video files, or a reel link dragged from another browser tab.
+    let depth = 0;
+    const hasPayload = (e: DragEvent) =>
+      !!e.dataTransfer && Array.from(e.dataTransfer.types).some((t) => t === "Files" || t === "text/uri-list" || t === "text/plain");
+    const onEnter = (e: DragEvent) => {
+      if (!hasPayload(e)) return;
+      depth++;
+      setDragging(true);
+    };
+    const onLeave = () => {
+      depth = Math.max(0, depth - 1);
+      if (!depth) setDragging(false);
+    };
+    const onOver = (e: DragEvent) => {
+      if (hasPayload(e)) e.preventDefault();
+    };
+    const onDrop = (e: DragEvent) => {
+      depth = 0;
+      setDragging(false);
+      if (!e.dataTransfer) return;
+      e.preventDefault();
+      if (e.dataTransfer.files.length) addFiles(e.dataTransfer.files);
+      else addLinks(e.dataTransfer.getData("text/uri-list") || e.dataTransfer.getData("text/plain"), "a dragged link");
+    };
+    document.addEventListener("paste", onPaste);
+    window.addEventListener("dragenter", onEnter);
+    window.addEventListener("dragleave", onLeave);
+    window.addEventListener("dragover", onOver);
+    window.addEventListener("drop", onDrop);
+    return () => {
+      document.removeEventListener("paste", onPaste);
+      window.removeEventListener("dragenter", onEnter);
+      window.removeEventListener("dragleave", onLeave);
+      window.removeEventListener("dragover", onOver);
+      window.removeEventListener("drop", onDrop);
+    };
+  }, [addFiles, addLinks]);
+
   // ----- derived stats -----
 
   const stats = useMemo(() => {
@@ -721,20 +934,55 @@ export function VideoToPromptApp() {
 
   const modelLabel = `${SUPPORTED_MODELS.find((m) => m.id === model)?.label.split(" — ")[0] ?? model}${
     autoSwitch ? " + auto-switch" : ""
-  }${apiKeys.length > 1 ? ` · ${apiKeys.length} keys` : ""}`;
+  }${apiKeys.length > 1 ? `, ${apiKeys.length} keys` : ""}`;
   const single = items.length === 1;
   const pendingCount = stats.queued + stats.stopped;
 
+  const counts: Record<Filter, number> = {
+    all: items.length,
+    running: stats.runningItems.length,
+    waiting: stats.queued + stats.stopped,
+    done: stats.done,
+    failed: stats.failed,
+  };
+  const q = search.trim().toLowerCase();
+  const visibleItems = items.filter((it) => {
+    const inFilter =
+      filter === "all" ||
+      (filter === "running" && it.status === "running") ||
+      (filter === "waiting" && (it.status === "queued" || it.status === "stopped")) ||
+      (filter === "done" && it.status === "done") ||
+      (filter === "failed" && it.status === "failed");
+    if (!inFilter) return false;
+    if (!q) return true;
+    return [it.name, it.link, it.info?.account, it.info?.description, it.prompt]
+      .filter(Boolean)
+      .some((s) => s!.toLowerCase().includes(q));
+  });
+
   return (
     <div className="flex min-h-dvh flex-col">
-      <header className="mx-auto flex w-full max-w-4xl items-center justify-between px-6 pt-6">
-        <div className="flex items-center gap-2">
+      <header className="mx-auto flex w-full max-w-6xl items-center justify-between gap-3 px-4 pt-5 sm:px-6">
+        <div className="flex items-center gap-2.5">
           <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-[#6366f1] to-[#8b5cf6] text-white">
             <span className="text-sm font-bold">V2P</span>
           </div>
-          <span className="font-medium">Video to Prompt</span>
+          <span className="font-semibold tracking-tight">Video to Prompt</span>
+          {sessionLoaded && items.length > 0 && (
+            <span className="hidden items-center gap-1 text-xs text-[var(--muted-foreground)] sm:inline-flex" title="Your queue, results and videos are saved in this browser, so a reload or restart loses nothing.">
+              <HardDriveDownload size={12} /> Saved on this computer
+            </span>
+          )}
         </div>
         <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setBrowserButtonOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm text-[var(--muted-foreground)] transition hover:bg-white/5 hover:text-[var(--foreground)]"
+          >
+            <MousePointerClick size={16} />
+            <span className="hidden sm:inline">Browser button</span>
+          </button>
           <a
             href={GITHUB_URL}
             target="_blank"
@@ -755,112 +1003,82 @@ export function VideoToPromptApp() {
         </div>
       </header>
 
-      <main
-        className={`mx-auto flex w-full max-w-4xl flex-1 flex-col items-center px-4 sm:px-6 ${
-          items.length ? "py-8" : "py-12 sm:py-20"
-        }`}
-      >
-        <div className="text-center">
-          <h1 className={`font-semibold tracking-tight ${items.length ? "text-3xl" : "text-4xl sm:text-5xl"}`}>
-            Video to Prompt
-          </h1>
-          {!items.length && (
-            <p className="mx-auto mt-4 max-w-xl text-base text-[var(--muted-foreground)] sm:text-lg">
-              Drop videos or paste TikTok / Instagram links — one or a whole batch — and get ready-to-use prompts
-              for Veo, Sora, Seedance, and any AI video generator. Powered by Gemini, free, open source.
-            </p>
-          )}
-        </div>
+      <main className="mx-auto grid w-full max-w-6xl flex-1 gap-6 px-4 py-6 sm:px-6 lg:grid-cols-[minmax(0,23rem)_minmax(0,1fr)] lg:items-start">
+        {/* left: add + run controls — stays in view while the queue scrolls */}
+        <aside className="space-y-4 lg:sticky lg:top-6">
+          <div className="rounded-2xl border border-[var(--border)] bg-[var(--muted)]/50 p-3">
+            <div className="mb-3 flex gap-1 rounded-xl bg-black/30 p-1 text-sm" role="tablist" aria-label="How to add videos">
+              {(
+                [
+                  ["links", "Reel links", Link2],
+                  ["files", "Video files", Upload],
+                ] as const
+              ).map(([mode, label, Icon]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  role="tab"
+                  aria-selected={inputMode === mode}
+                  onClick={() => setInputMode(mode)}
+                  className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
+                    inputMode === mode
+                      ? "bg-[var(--accent)] text-white"
+                      : "text-[var(--muted-foreground)] hover:bg-white/5 hover:text-[var(--foreground)]"
+                  }`}
+                >
+                  <Icon size={14} /> {label}
+                </button>
+              ))}
+            </div>
 
-        <div className={`w-full max-w-3xl ${items.length ? "mt-6" : "mt-12"}`}>
-          {/* input mode tabs */}
-          <div className="mb-3 flex gap-1 rounded-xl border border-[var(--border)] bg-[var(--muted)]/40 p-1 text-sm" role="tablist">
-            {(
-              [
-                ["files", "Upload videos", Upload],
-                ["links", "Paste TikTok / Instagram links", Link2],
-              ] as const
-            ).map(([mode, label, Icon]) => (
+            {inputMode === "links" ? (
+              <div>
+                <textarea
+                  value={linkText}
+                  onChange={(e) => setLinkText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) addLinks(linkText);
+                  }}
+                  rows={4}
+                  placeholder={"One link per line:\nhttps://www.tiktok.com/@user/video/7300000000000000000\nhttps://www.instagram.com/reel/AbCdEfGhIjK/"}
+                  className="w-full resize-y rounded-lg border border-[var(--border)] bg-black/30 px-3 py-2 font-mono text-xs leading-relaxed outline-none placeholder:text-[var(--muted-foreground)]/60 focus:border-[var(--accent)]/60"
+                  aria-label="TikTok or Instagram links"
+                />
+                <div className="mt-2 flex items-center justify-between gap-2">
+                  <span className="text-xs text-[var(--muted-foreground)]">Ctrl+Enter to add</span>
+                  <button
+                    type="button"
+                    onClick={() => addLinks(linkText)}
+                    disabled={!linkText.trim()}
+                    className={`${btn} bg-[var(--accent)] text-white hover:opacity-90`}
+                  >
+                    <Link2 size={14} /> {linksInText > 1 ? `Add ${linksInText} links` : "Add links"}
+                  </button>
+                </div>
+              </div>
+            ) : (
               <button
-                key={mode}
                 type="button"
-                role="tab"
-                aria-selected={inputMode === mode}
-                onClick={() => setInputMode(mode)}
-                className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
-                  inputMode === mode
-                    ? "bg-[var(--accent)] text-white"
-                    : "text-[var(--muted-foreground)] hover:bg-white/5 hover:text-[var(--foreground)]"
-                }`}
+                onClick={() => inputRef.current?.click()}
+                className="flex w-full flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-[var(--border)] bg-black/20 px-4 py-8 text-center transition hover:border-[var(--accent)]/60 hover:bg-black/30"
               >
-                <Icon size={14} /> {label}
+                <Upload size={24} className="text-[var(--muted-foreground)]" />
+                <span className="text-sm font-medium">Choose videos, or drop them anywhere</span>
+                <span className="text-xs text-[var(--muted-foreground)]">MP4, MOV, WebM and more, up to 2 GB each</span>
               </button>
-            ))}
+            )}
+            <input
+              ref={inputRef}
+              type="file"
+              multiple
+              accept="video/*,.mkv,.avi,.wmv,.3gp,.flv"
+              className="hidden"
+              onChange={(e) => addFiles(e.target.files)}
+            />
           </div>
 
-          {inputMode === "links" ? (
-            <div className="rounded-2xl border border-[var(--border)] bg-[var(--muted)]/40 p-3">
-              <textarea
-                value={linkText}
-                onChange={(e) => setLinkText(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) addLinks(linkText);
-                }}
-                rows={items.length ? 3 : 6}
-                placeholder={"Paste links, one per line:\nhttps://www.tiktok.com/@user/video/7300000000000000000\nhttps://www.instagram.com/reel/AbCdEfGhIjK/"}
-                className="w-full resize-y rounded-lg border border-[var(--border)] bg-black/30 px-3 py-2 font-mono text-xs leading-relaxed outline-none placeholder:text-[var(--muted-foreground)]/60 focus:border-[var(--accent)]/60"
-                aria-label="TikTok or Instagram links"
-              />
-              <div className="mt-2 flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => addLinks(linkText)}
-                  disabled={!linkText.trim()}
-                  className={`${btn} bg-[var(--accent)] text-white hover:opacity-90`}
-                >
-                  <Link2 size={14} /> {linksInText > 1 ? `Add ${linksInText} links` : "Add links"}
-                </button>
-                <p className="text-xs text-[var(--muted-foreground)]">
-                  Reels are downloaded on your computer with yt-dlp (free) with their views, likes, comments, shares and
-                  caption. Instagram hides views, shares and followers from logged-out visitors.
-                </p>
-              </div>
-            </div>
-          ) : (
-          <button
-            type="button"
-            onClick={() => inputRef.current?.click()}
-            onDragOver={(e) => e.preventDefault()}
-            onDrop={(e) => {
-              e.preventDefault();
-              addFiles(e.dataTransfer.files);
-            }}
-            className={`flex w-full items-center justify-center rounded-2xl border-2 border-dashed border-[var(--border)] bg-[var(--muted)]/40 text-center transition hover:border-[var(--accent)]/60 hover:bg-[var(--muted)]/70 ${
-              items.length ? "gap-3 px-4 py-4" : "flex-col p-12"
-            }`}
-          >
-            <Upload size={items.length ? 18 : 32} className="text-[var(--muted-foreground)]" />
-            <div className={items.length ? "text-left" : ""}>
-              <p className={`font-medium ${items.length ? "text-sm" : "mt-4 text-base"}`}>
-                {items.length ? "Add more videos" : "Drop videos here, or click to choose"}
-              </p>
-              <p className="mt-1 text-xs text-[var(--muted-foreground)] sm:text-sm">
-                One or many at once · MP4, MOV, WebM and others · up to 2 GB each
-              </p>
-            </div>
-          </button>
-          )}
-          <input
-            ref={inputRef}
-            type="file"
-            multiple
-            accept="video/*,.mkv,.avi,.wmv,.3gp,.flv"
-            className="hidden"
-            onChange={(e) => addFiles(e.target.files)}
-          />
-
           {notice && (
-            <div className="mt-3 flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-200">
+            <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-200" role="status">
               <AlertTriangle size={14} className="mt-0.5 shrink-0" />
               <span className="flex-1">{notice}</span>
               <button type="button" onClick={() => setNotice(null)} aria-label="Dismiss">
@@ -870,14 +1088,14 @@ export function VideoToPromptApp() {
           )}
 
           {hydrated && !apiKeys.length && (
-            <div className="mt-4 rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm">
-              <span className="text-amber-200">You&apos;ll need a free Gemini API key to generate prompts. </span>
+            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm">
+              <span className="text-amber-200">Add a free Gemini API key to generate prompts. </span>
               <button
                 type="button"
                 onClick={() => setSettingsOpen(true)}
                 className="font-medium text-amber-100 underline-offset-2 hover:underline"
               >
-                Add it in Settings
+                Open Settings
               </button>
             </div>
           )}
@@ -901,34 +1119,124 @@ export function VideoToPromptApp() {
               onClear={clearAll}
             />
           )}
+        </aside>
 
-          <div className="mt-4 space-y-3">
-            {items.map((it, i) => (
-              <ItemCard
-                key={it.id}
-                item={it}
-                index={i}
-                total={items.length}
-                now={now}
-                single={single}
-                busy={running}
-                onRemove={() => removeItem(it.id)}
-                onRun={() => queueAndRun((x) => x.id === it.id)}
-              />
-            ))}
-          </div>
-        </div>
+        {/* right: the queue */}
+        <section className="min-w-0" aria-label="Videos">
+          {!items.length ? (
+            <EmptyState onBrowserButton={() => setBrowserButtonOpen(true)} onPasteLinks={() => setInputMode("links")} loading={!sessionLoaded} />
+          ) : (
+            <>
+              <div className="mb-3 flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap gap-1" role="tablist" aria-label="Filter videos">
+                  {(
+                    [
+                      ["all", "All"],
+                      ["running", "Working"],
+                      ["waiting", "Waiting"],
+                      ["done", "Done"],
+                      ["failed", "Failed"],
+                    ] as const
+                  ).map(([f, label]) =>
+                    f !== "all" && !counts[f] && filter !== f ? null : (
+                      <button
+                        key={f}
+                        type="button"
+                        role="tab"
+                        aria-selected={filter === f}
+                        onClick={() => setFilter(f)}
+                        className={`rounded-full px-3 py-1 text-xs font-medium transition ${
+                          filter === f
+                            ? "bg-white/10 text-[var(--foreground)]"
+                            : "text-[var(--muted-foreground)] hover:bg-white/5 hover:text-[var(--foreground)]"
+                        }`}
+                      >
+                        {label} <span className="tabular-nums opacity-70">{counts[f]}</span>
+                      </button>
+                    ),
+                  )}
+                </div>
+                <label className="relative ml-auto w-full sm:w-56">
+                  <Search size={13} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--muted-foreground)]" />
+                  <input
+                    type="search"
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    placeholder="Search account, caption, prompt"
+                    className="w-full rounded-lg border border-[var(--border)] bg-black/30 py-1.5 pl-8 pr-3 text-xs outline-none placeholder:text-[var(--muted-foreground)]/70 focus:border-[var(--accent)]/60"
+                    aria-label="Search videos"
+                  />
+                </label>
+              </div>
+
+              <div className="space-y-3">
+                {visibleItems.map((it) => (
+                  <ItemCard
+                    key={it.id}
+                    item={it}
+                    index={items.indexOf(it)}
+                    total={items.length}
+                    now={now}
+                    single={single}
+                    busy={running}
+                    onRemove={() => removeItem(it.id)}
+                    onRun={() => queueAndRun((x) => x.id === it.id)}
+                  />
+                ))}
+                {!visibleItems.length && (
+                  <p className="rounded-xl border border-dashed border-[var(--border)] px-4 py-8 text-center text-sm text-[var(--muted-foreground)]">
+                    No videos match{q ? ` "${search.trim()}"` : ""}.{" "}
+                    <button type="button" className="underline underline-offset-2 hover:text-[var(--foreground)]" onClick={() => { setFilter("all"); setSearch(""); }}>
+                      Show all
+                    </button>
+                  </p>
+                )}
+              </div>
+            </>
+          )}
+        </section>
       </main>
 
-      <footer className="mx-auto flex w-full max-w-4xl flex-col items-center justify-between gap-2 px-6 py-8 text-xs text-[var(--muted-foreground)] sm:flex-row">
-        <p>Open source · MIT</p>
+      <footer className="mx-auto flex w-full max-w-6xl flex-col items-center justify-between gap-2 px-6 py-6 text-xs text-[var(--muted-foreground)] sm:flex-row">
+        <p>Open source, MIT license</p>
         <div className="flex items-center gap-4">
           <a href={GITHUB_URL} target="_blank" rel="noopener noreferrer" className="hover:text-[var(--foreground)]">
             GitHub
           </a>
-          <span>Powered by Google Gemini</span>
+          <span>Prompts by Google Gemini</span>
         </div>
       </footer>
+
+      {dragging && (
+        <div className="pointer-events-none fixed inset-3 z-40 flex items-center justify-center rounded-3xl border-2 border-dashed border-[var(--accent)] bg-[var(--background)]/80 backdrop-blur-sm">
+          <div className="text-center">
+            <Upload size={32} className="mx-auto text-[var(--accent)]" />
+            <p className="mt-3 text-lg font-semibold">Drop to add</p>
+            <p className="mt-1 text-sm text-[var(--muted-foreground)]">Video files, or a reel link dragged from another tab</p>
+          </div>
+        </div>
+      )}
+
+      <div className="fixed bottom-4 right-4 z-50 flex w-[min(22rem,calc(100vw-2rem))] flex-col gap-2" aria-live="polite">
+        {toasts.map((t) => (
+          <div key={t.id} className="flex items-center gap-3 rounded-xl border border-[var(--border)] bg-[var(--muted)] px-4 py-3 text-sm shadow-lg shadow-black/40">
+            <Check size={14} className="shrink-0 text-[var(--success)]" />
+            <span className="flex-1">{t.text}</span>
+            {t.action && (
+              <button
+                type="button"
+                onClick={() => {
+                  t.action!.run();
+                  setToasts((all) => all.filter((x) => x.id !== t.id));
+                }}
+                className="shrink-0 rounded-md bg-[var(--accent)] px-2.5 py-1 text-xs font-semibold text-white hover:opacity-90"
+              >
+                {t.action.label}
+              </button>
+            )}
+          </div>
+        ))}
+      </div>
 
       <ApiKeyDialog
         open={settingsOpen}
@@ -944,8 +1252,66 @@ export function VideoToPromptApp() {
           setModel(m);
           setAutoSwitch(auto);
           setSettingsOpen(false);
+          toast("Settings saved.");
         }}
       />
+      <BrowserButtonDialog open={browserButtonOpen} onClose={() => setBrowserButtonOpen(false)} />
+    </div>
+  );
+}
+
+/** What to do first: the three ways to add reels. */
+function EmptyState({ onBrowserButton, onPasteLinks, loading }: { onBrowserButton: () => void; onPasteLinks: () => void; loading: boolean }) {
+  if (loading) {
+    return (
+      <div className="flex items-center gap-2 px-2 py-16 text-sm text-[var(--muted-foreground)]">
+        <Loader2 size={14} className="animate-spin" /> Loading your last session…
+      </div>
+    );
+  }
+  const ways = [
+    {
+      Icon: ClipboardPaste,
+      title: "Paste reel links",
+      text: "Copy a TikTok or Instagram link and press Ctrl+V anywhere on this page, or paste a whole list in Reel links.",
+      action: { label: "Open Reel links", run: onPasteLinks },
+    },
+    {
+      Icon: MousePointerClick,
+      title: "Add from TikTok or Instagram",
+      text: "A button on the reel you're watching sends it here in one click, even while a batch is running.",
+      action: { label: "Set up the browser button", run: onBrowserButton },
+    },
+    {
+      Icon: Upload,
+      title: "Drop video files",
+      text: "Drag videos from your computer onto this page. Your own recordings work too.",
+    },
+  ];
+  return (
+    <div className="px-1 pt-2 lg:pt-6">
+      <h1 className="max-w-xl text-3xl font-semibold leading-tight tracking-tight sm:text-4xl">Turn reels into prompts you can reuse.</h1>
+      <p className="mt-3 max-w-xl text-[var(--muted-foreground)]">
+        Each video comes back as a time-coded prompt for Veo, Sora, Seedance or Kling, with the text shown on screen in
+        every scene, plus the reel&apos;s stats in a file you can keep.
+      </p>
+      <ul className="mt-8 grid gap-3 sm:grid-cols-3">
+        {ways.map(({ Icon, title, text, action }) => (
+          <li key={title} className="flex flex-col rounded-2xl border border-[var(--border)] bg-[var(--muted)]/40 p-4">
+            <Icon size={18} className="text-[var(--accent)]" />
+            <h2 className="mt-3 text-sm font-semibold">{title}</h2>
+            <p className="mt-1 flex-1 text-xs leading-relaxed text-[var(--muted-foreground)]">{text}</p>
+            {action && (
+              <button type="button" onClick={action.run} className="mt-3 self-start text-xs font-medium text-[var(--accent)] hover:underline">
+                {action.label}
+              </button>
+            )}
+          </li>
+        ))}
+      </ul>
+      <p className="mt-6 text-xs text-[var(--muted-foreground)]">
+        Your queue and results are saved in this browser, so closing the tab or restarting the computer loses nothing.
+      </p>
     </div>
   );
 }
@@ -1014,7 +1380,7 @@ function SummaryPanel(props: {
         {cur && <div className="h-full animate-pulse bg-[var(--accent)]" style={{ width: seg(stats.runningItems.length) }} />}
       </div>
 
-      <dl className="mt-3 grid grid-cols-3 gap-2 text-center sm:grid-cols-6">
+      <dl className="mt-3 grid grid-cols-3 gap-2 text-center">
         <Stat label="Done" value={stats.done} tone="text-[var(--success)]" />
         <Stat label="Failed" value={stats.failed} tone={stats.failed ? "text-[var(--danger)]" : undefined} />
         <Stat label="Waiting" value={stats.queued + stats.stopped} />
@@ -1089,7 +1455,7 @@ function SummaryPanel(props: {
 function Stat({ label, value, tone }: { label: string; value: string | number; tone?: string }) {
   return (
     <div className="rounded-lg bg-black/30 px-2 py-1.5">
-      <dt className="text-[10px] uppercase tracking-wide text-[var(--muted-foreground)]">{label}</dt>
+      <dt className="text-[11px] text-[var(--muted-foreground)]">{label}</dt>
       <dd className={`text-sm font-semibold tabular-nums ${tone ?? ""}`}>{value}</dd>
     </div>
   );
@@ -1260,7 +1626,7 @@ function ItemCard(props: {
         <div className="mt-3 rounded-xl border border-[var(--border)] bg-black/30 p-4">
           {item.onScreen && (
             <div className="mb-3 border-b border-[var(--border)] pb-3">
-              <h4 className="mb-1 text-xs font-semibold uppercase tracking-wide text-[var(--muted-foreground)]">
+              <h4 className="mb-1 text-xs font-semibold text-[var(--muted-foreground)]">
                 On-screen text
               </h4>
               <p className="whitespace-pre-wrap font-mono text-xs leading-relaxed">{formatOnScreenText(item.onScreen)}</p>
