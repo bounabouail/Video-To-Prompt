@@ -3,19 +3,29 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Bookmark,
+  Calendar,
   Check,
   ChevronDown,
   Circle,
+  Clock,
   Copy,
   Download,
+  ExternalLink,
+  Eye,
+  Heart,
+  Link2,
   Loader2,
+  MessageCircle,
   Play,
   RefreshCw,
   RotateCcw,
   Settings,
+  Share2,
   Square,
   Trash2,
   Upload,
+  Users,
   X,
 } from "lucide-react";
 
@@ -50,6 +60,15 @@ import {
   saveApiKey,
   saveModel,
 } from "../lib/storage";
+import {
+  detectPlatform,
+  extractLinks,
+  formatAllPrompts,
+  formatPromptFile,
+  formatReelsCsv,
+  idFromUrl,
+  type ReelInfo,
+} from "../lib/reel-format";
 import { ApiKeyDialog } from "./ApiKeyDialog";
 
 const SEEGEN_BASE = "https://seegen.ai/app";
@@ -92,8 +111,8 @@ function isVideoFile(f: File): boolean {
   return VIDEO_EXTENSIONS.some((ext) => lower.endsWith(ext));
 }
 
-function downloadText(filename: string, text: string) {
-  const url = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
+function downloadText(filename: string, text: string, type = "text/plain;charset=utf-8") {
+  const url = URL.createObjectURL(new Blob([text], { type }));
   const a = document.createElement("a");
   a.href = url;
   a.download = filename;
@@ -107,7 +126,11 @@ function seegenLink(prompt: string): string {
   return `${SEEGEN_BASE}?${new URLSearchParams({ prompt, ...UTM_PARAMS }).toString()}`;
 }
 
-const STEP_LABEL: Record<Step, string> = {
+/** Steps shown in the UI: the Gemini steps, plus downloading the reel for link items. */
+type UiStep = Step | "fetching";
+
+const STEP_LABEL: Record<UiStep, string> = {
+  fetching: "Download reel",
   reading: "Read video",
   uploading: "Upload to Gemini",
   processing: "Gemini processing",
@@ -134,13 +157,20 @@ interface RetryInfo {
 
 interface QueueItem {
   id: string;
-  file: File;
-  url: string;
+  /** Display name: the file name, or for links the platform + reel id until it is downloaded. */
+  name: string;
+  /** The video. For link items it is set once the reel has been downloaded. */
+  file?: File;
+  previewUrl?: string;
+  /** Original TikTok / Instagram link, for link items. */
+  link?: string;
+  /** Public reel details (views, likes…), for link items. */
+  info?: ReelInfo;
   path: UploadPath;
   status: ItemStatus;
-  step?: Step;
-  stepStarts: Partial<Record<Step, number>>;
-  stepEnds: Partial<Record<Step, number>>;
+  step?: UiStep;
+  stepStarts: Partial<Record<UiStep, number>>;
+  stepEnds: Partial<Record<UiStep, number>>;
   readPercent?: number;
   checks?: number;
   retry?: RetryInfo;
@@ -167,7 +197,9 @@ function freshRunState(): Partial<QueueItem> {
   };
 }
 
-function applyEvent(item: QueueItem, ev: ProgressEvent, now: number): QueueItem {
+type UiEvent = ProgressEvent | { type: "step"; step: "fetching"; percent?: undefined; checks?: undefined };
+
+function applyEvent(item: QueueItem, ev: UiEvent, now: number): QueueItem {
   switch (ev.type) {
     case "start":
       return { ...item, path: ev.path };
@@ -198,6 +230,62 @@ function applyEvent(item: QueueItem, ev: ProgressEvent, now: number): QueueItem 
   }
 }
 
+function stepsFor(item: QueueItem): UiStep[] {
+  return item.link ? ["fetching", ...STEPS_BY_PATH[item.path]] : STEPS_BY_PATH[item.path];
+}
+
+const PLATFORM_LABEL = { tiktok: "TikTok", instagram: "Instagram", other: "Link" } as const;
+
+function linkLabel(url: string): string {
+  return `${PLATFORM_LABEL[detectPlatform(url)]} · ${idFromUrl(url) ?? url.replace(/^https?:\/\/(www\.)?/, "")}`;
+}
+
+function safeFileName(s: string): string {
+  return s.replace(/[<>:"/\\|?*\x00-\x1f]+/g, "_").replace(/\s+/g, "_").slice(0, 120);
+}
+
+/** Name for the item's .txt download (and its title in ALL_PROMPTS.txt). */
+function itemBaseName(item: QueueItem): string {
+  if (item.info) return safeFileName(`${item.info.account ?? item.info.platform}_${item.info.id ?? item.id.slice(0, 8)}`);
+  return baseName(item.name);
+}
+
+function decodeReelInfo(header: string | null): ReelInfo | undefined {
+  if (!header) return undefined;
+  try {
+    const bytes = Uint8Array.from(atob(header), (c) => c.charCodeAt(0));
+    return JSON.parse(new TextDecoder().decode(bytes)) as ReelInfo;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Downloads a TikTok / Instagram reel through the app's local /api/reel route (yt-dlp). */
+async function fetchReel(url: string, signal: AbortSignal): Promise<{ file: File; info?: ReelInfo }> {
+  const res = await fetch("/api/reel", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ url }),
+    signal,
+  });
+  if (!res.ok) {
+    let msg = "";
+    try {
+      msg = (await res.json()).error ?? "";
+    } catch {
+      // not JSON
+    }
+    if (res.status === 404 || res.status === 405) {
+      msg = "Links only work when the app runs on your computer (pnpm dev). This copy of the app can't download reels.";
+    }
+    throw new Error(msg || `Download failed (HTTP ${res.status}).`);
+  }
+  const info = decodeReelInfo(res.headers.get("x-reel-info"));
+  const blob = await res.blob();
+  const name = `${safeFileName(`${info?.account ?? detectPlatform(url)}_${info?.id ?? idFromUrl(url) ?? "reel"}`)}.mp4`;
+  return { file: new File([blob], name, { type: "video/mp4" }), info };
+}
+
 // ---------- component ----------
 
 export function VideoToPromptApp() {
@@ -215,6 +303,8 @@ export function VideoToPromptApp() {
   const [notice, setNotice] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [copiedAll, setCopiedAll] = useState(false);
+  const [inputMode, setInputMode] = useState<"files" | "links">("files");
+  const [linkText, setLinkText] = useState("");
   const abortRef = useRef<AbortController | null>(null);
   const runningRef = useRef(false);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -249,14 +339,19 @@ export function VideoToPromptApp() {
     window.addEventListener("beforeunload", onBeforeUnload);
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
   }, [running]);
-  useEffect(() => () => itemsRef.current.forEach((it) => URL.revokeObjectURL(it.url)), []);
+  useEffect(
+    () => () => itemsRef.current.forEach((it) => it.previewUrl && URL.revokeObjectURL(it.previewUrl)),
+    [],
+  );
 
   // ----- adding / removing -----
 
   const addFiles = useCallback(
     (files: FileList | File[] | null) => {
       if (!files) return;
-      const existing = new Set(itemsRef.current.map((it) => `${it.file.name}|${it.file.size}|${it.file.lastModified}`));
+      const existing = new Set(
+        itemsRef.current.filter((it) => it.file && !it.link).map((it) => `${it.file!.name}|${it.file!.size}|${it.file!.lastModified}`),
+      );
       const added: QueueItem[] = [];
       const skipped: string[] = [];
       for (const f of Array.from(files)) {
@@ -273,8 +368,9 @@ export function VideoToPromptApp() {
         existing.add(key);
         added.push({
           id: crypto.randomUUID(),
+          name: f.name,
           file: f,
-          url: URL.createObjectURL(f),
+          previewUrl: URL.createObjectURL(f),
           path: uploadPathFor(f),
           status: "queued",
           stepStarts: {},
@@ -282,10 +378,39 @@ export function VideoToPromptApp() {
           attempt: 1,
         });
       }
-      added.sort((a, b) => a.file.name.localeCompare(b.file.name));
+      added.sort((a, b) => a.name.localeCompare(b.name));
       if (added.length) mutate((prev) => [...prev, ...added]);
       setNotice(skipped.length ? `Skipped ${skipped.length}: ${skipped.join(", ")}` : null);
       if (inputRef.current) inputRef.current.value = "";
+    },
+    [mutate],
+  );
+
+  const addLinks = useCallback(
+    (text: string) => {
+      const { links, skipped } = extractLinks(text);
+      const existing = new Set(itemsRef.current.map((it) => it.link).filter(Boolean));
+      const fresh = links.filter((l) => !existing.has(l));
+      const added: QueueItem[] = fresh.map((link) => ({
+        id: crypto.randomUUID(),
+        name: linkLabel(link),
+        link,
+        path: "inline",
+        status: "queued",
+        stepStarts: {},
+        stepEnds: {},
+        attempt: 1,
+      }));
+      if (added.length) mutate((prev) => [...prev, ...added]);
+      const notes: string[] = [];
+      if (skipped.length) {
+        const one = skipped.length === 1;
+        notes.push(`Skipped ${skipped.length} link${one ? " that isn't" : "s that aren't"} TikTok or Instagram: ${skipped.join(", ")}`);
+      }
+      if (links.length - fresh.length) notes.push(`${links.length - fresh.length} already in the list.`);
+      if (!links.length && !skipped.length) notes.push("No links found — paste TikTok or Instagram links, one per line.");
+      setNotice(notes.length ? notes.join(" ") : null);
+      if (added.length) setLinkText("");
     },
     [mutate],
   );
@@ -294,7 +419,7 @@ export function VideoToPromptApp() {
     (id: string) => {
       const it = itemsRef.current.find((x) => x.id === id);
       if (!it || it.status === "running") return;
-      URL.revokeObjectURL(it.url);
+      if (it.previewUrl) URL.revokeObjectURL(it.previewUrl);
       mutate((prev) => prev.filter((x) => x.id !== id));
     },
     [mutate],
@@ -302,7 +427,7 @@ export function VideoToPromptApp() {
 
   const clearAll = useCallback(() => {
     if (runningRef.current) return;
-    itemsRef.current.forEach((it) => URL.revokeObjectURL(it.url));
+    itemsRef.current.forEach((it) => it.previewUrl && URL.revokeObjectURL(it.previewUrl));
     mutate(() => []);
     setNotice(null);
     setRunStartedAt(null);
@@ -336,8 +461,29 @@ export function VideoToPromptApp() {
         const id = next.id;
         patch(id, { ...freshRunState(), status: "running", startedAt: Date.now() });
         try {
+          let file = next.file;
+          if (next.link) {
+            if (!file) {
+              patch(id, (it) => applyEvent(it, { type: "step", step: "fetching" }, Date.now()));
+              const reel = await fetchReel(next.link, controller.signal);
+              file = reel.file;
+              const previewUrl = URL.createObjectURL(file);
+              patch(id, {
+                file,
+                previewUrl,
+                info: reel.info,
+                name: reel.info?.account ? `@${reel.info.account} · ${linkLabel(next.link)}` : next.name,
+                path: uploadPathFor(file),
+              });
+            } else {
+              // Already downloaded on an earlier run (regenerate / retry): no need to fetch again.
+              const t = Date.now();
+              patch(id, (it) => ({ ...it, stepStarts: { ...it.stepStarts, fetching: t }, stepEnds: { ...it.stepEnds, fetching: t } }));
+            }
+          }
+          if (!file) throw new Error("No video to process.");
           const text = await generatePromptFromVideo({
-            file: next.file,
+            file,
             apiKey,
             model,
             signal: controller.signal,
@@ -411,14 +557,16 @@ export function VideoToPromptApp() {
     };
   }, [items, now, running]);
 
+  const doneItems = useMemo(() => items.filter((it) => it.status === "done" && it.prompt), [items]);
   const allText = useMemo(
-    () =>
-      items
-        .filter((it) => it.status === "done" && it.prompt)
-        .map((it) => `==================== ${it.file.name} ====================\n\n${it.prompt}\n`)
-        .join("\n\n"),
-    [items],
+    () => formatAllPrompts(doneItems.map((it) => ({ title: itemBaseName(it), prompt: it.prompt!, info: it.info }))),
+    [doneItems],
   );
+  const csvText = useMemo(() => {
+    const rows = doneItems.filter((it) => it.info).map((it) => ({ info: it.info!, promptFile: `${itemBaseName(it)}.txt` }));
+    return rows.length ? formatReelsCsv(rows) : "";
+  }, [doneItems]);
+  const linksInText = useMemo(() => extractLinks(linkText).links.length, [linkText]);
 
   const handleCopyAll = useCallback(async () => {
     if (!allText) return;
@@ -472,14 +620,67 @@ export function VideoToPromptApp() {
           </h1>
           {!items.length && (
             <p className="mx-auto mt-4 max-w-xl text-base text-[var(--muted-foreground)] sm:text-lg">
-              Drop one video or a whole batch, get ready-to-use prompts for Veo, Sora, Seedance, and any AI
-              video generator. Powered by Gemini, free, open source.
+              Drop videos or paste TikTok / Instagram links — one or a whole batch — and get ready-to-use prompts
+              for Veo, Sora, Seedance, and any AI video generator. Powered by Gemini, free, open source.
             </p>
           )}
         </div>
 
         <div className={`w-full max-w-3xl ${items.length ? "mt-6" : "mt-12"}`}>
-          {/* drop zone */}
+          {/* input mode tabs */}
+          <div className="mb-3 flex gap-1 rounded-xl border border-[var(--border)] bg-[var(--muted)]/40 p-1 text-sm" role="tablist">
+            {(
+              [
+                ["files", "Upload videos", Upload],
+                ["links", "Paste TikTok / Instagram links", Link2],
+              ] as const
+            ).map(([mode, label, Icon]) => (
+              <button
+                key={mode}
+                type="button"
+                role="tab"
+                aria-selected={inputMode === mode}
+                onClick={() => setInputMode(mode)}
+                className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
+                  inputMode === mode
+                    ? "bg-[var(--accent)] text-white"
+                    : "text-[var(--muted-foreground)] hover:bg-white/5 hover:text-[var(--foreground)]"
+                }`}
+              >
+                <Icon size={14} /> {label}
+              </button>
+            ))}
+          </div>
+
+          {inputMode === "links" ? (
+            <div className="rounded-2xl border border-[var(--border)] bg-[var(--muted)]/40 p-3">
+              <textarea
+                value={linkText}
+                onChange={(e) => setLinkText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) addLinks(linkText);
+                }}
+                rows={items.length ? 3 : 6}
+                placeholder={"Paste links, one per line:\nhttps://www.tiktok.com/@user/video/7300000000000000000\nhttps://www.instagram.com/reel/AbCdEfGhIjK/"}
+                className="w-full resize-y rounded-lg border border-[var(--border)] bg-black/30 px-3 py-2 font-mono text-xs leading-relaxed outline-none placeholder:text-[var(--muted-foreground)]/60 focus:border-[var(--accent)]/60"
+                aria-label="TikTok or Instagram links"
+              />
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => addLinks(linkText)}
+                  disabled={!linkText.trim()}
+                  className={`${btn} bg-[var(--accent)] text-white hover:opacity-90`}
+                >
+                  <Link2 size={14} /> {linksInText > 1 ? `Add ${linksInText} links` : "Add links"}
+                </button>
+                <p className="text-xs text-[var(--muted-foreground)]">
+                  Reels are downloaded on your computer with yt-dlp (free) with their views, likes, comments, shares and
+                  caption. Instagram hides views, shares and followers from logged-out visitors.
+                </p>
+              </div>
+            </div>
+          ) : (
           <button
             type="button"
             onClick={() => inputRef.current?.click()}
@@ -502,6 +703,7 @@ export function VideoToPromptApp() {
               </p>
             </div>
           </button>
+          )}
           <input
             ref={inputRef}
             type="file"
@@ -548,6 +750,7 @@ export function VideoToPromptApp() {
               onStop={stop}
               onRetryFailed={() => queueAndRun((it) => it.status === "failed")}
               onDownloadAll={() => downloadText("ALL_PROMPTS.txt", allText)}
+              onDownloadCsv={csvText ? () => downloadText("reels.csv", csvText, "text/csv;charset=utf-8") : undefined}
               onCopyAll={handleCopyAll}
               onClear={clearAll}
             />
@@ -626,6 +829,7 @@ function SummaryPanel(props: {
   onStop: () => void;
   onRetryFailed: () => void;
   onDownloadAll: () => void;
+  onDownloadCsv?: () => void;
   onCopyAll: () => void;
   onClear: () => void;
 }) {
@@ -674,7 +878,7 @@ function SummaryPanel(props: {
           <Loader2 size={14} className="shrink-0 animate-spin text-[var(--accent)]" />
           <span className="min-w-0 truncate">
             <span className="text-[var(--muted-foreground)]">Now: </span>
-            {cur.file.name}
+            {cur.name}
             <span className="text-[var(--muted-foreground)]">
               {" "}
               — {cur.retry ? "waiting to retry" : cur.step ? STEP_LABEL[cur.step].toLowerCase() : "starting"} ·{" "}
@@ -711,6 +915,11 @@ function SummaryPanel(props: {
         <button type="button" onClick={props.onDownloadAll} disabled={!props.hasResults} className={btnGhost}>
           <Download size={14} /> Download all (.txt)
         </button>
+        {props.onDownloadCsv && (
+          <button type="button" onClick={props.onDownloadCsv} className={btnGhost}>
+            <Download size={14} /> Reel stats (.csv)
+          </button>
+        )}
         <button type="button" onClick={props.onCopyAll} disabled={!props.hasResults} className={btnGhost}>
           {props.copiedAll ? <Check size={14} className="text-[var(--success)]" /> : <Copy size={14} />}
           {props.copiedAll ? "Copied" : "Copy all"}
@@ -756,7 +965,7 @@ function ItemCard(props: {
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const expanded = single || open;
-  const steps = STEPS_BY_PATH[item.path];
+  const steps = stepsFor(item);
   const badge = STATUS_BADGE[item.status];
   const elapsed = item.startedAt ? (item.finishedAt ?? now) - item.startedAt : null;
   const showSteps = item.status !== "queued" || single;
@@ -775,25 +984,50 @@ function ItemCard(props: {
       }`}
     >
       <div className="flex items-start gap-3">
-        <video
-          src={`${item.url}#t=0.1`}
-          className={`shrink-0 rounded-lg bg-black object-cover ${single ? "aspect-[9/16] w-28 sm:w-32" : "aspect-[9/16] w-12"}`}
-          muted
-          playsInline
-          preload="metadata"
-          controls={single}
-        />
+        {item.previewUrl ? (
+          <video
+            src={`${item.previewUrl}#t=0.1`}
+            className={`shrink-0 rounded-lg bg-black object-cover ${single ? "aspect-[9/16] w-28 sm:w-32" : "aspect-[9/16] w-12"}`}
+            muted
+            playsInline
+            preload="metadata"
+            controls={single}
+          />
+        ) : (
+          <div
+            className={`flex shrink-0 items-center justify-center rounded-lg bg-black/50 text-[10px] font-semibold text-[var(--muted-foreground)] ${
+              single ? "aspect-[9/16] w-28 sm:w-32" : "aspect-[9/16] w-12"
+            }`}
+          >
+            {item.link ? (detectPlatform(item.link) === "tiktok" ? "TikTok" : "IG") : ""}
+          </div>
+        )}
         <div className="min-w-0 flex-1">
           <div className="flex items-start gap-2">
             <div className="min-w-0 flex-1">
-              <p className="truncate text-sm font-medium" title={item.file.name}>
+              <p className="truncate text-sm font-medium" title={item.link ?? item.name}>
                 {props.total > 1 && <span className="mr-1.5 text-[var(--muted-foreground)]">{props.index + 1}.</span>}
-                {item.file.name}
+                {item.name}
               </p>
-              <p className="mt-0.5 text-xs text-[var(--muted-foreground)]">
-                {formatBytes(item.file.size)} · {item.path === "inline" ? "sent directly" : "via Gemini Files API"}
-                {elapsed !== null && ` · ${formatDuration(elapsed)}`}
-                {item.status === "running" && item.attempt > 1 && ` · attempt ${item.attempt}`}
+              <p className="mt-0.5 flex flex-wrap items-center gap-x-1 text-xs text-[var(--muted-foreground)]">
+                {item.link && (
+                  <a
+                    href={item.link}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-0.5 underline-offset-2 hover:text-[var(--foreground)] hover:underline"
+                  >
+                    open original <ExternalLink size={10} />
+                  </a>
+                )}
+                {item.link && item.file && <span>·</span>}
+                {item.file && (
+                  <span>
+                    {formatBytes(item.file.size)} · {item.path === "inline" ? "sent directly" : "via Gemini Files API"}
+                  </span>
+                )}
+                {elapsed !== null && <span>· {formatDuration(elapsed)}</span>}
+                {item.status === "running" && item.attempt > 1 && <span>· attempt {item.attempt}</span>}
               </p>
             </div>
             <span className={`shrink-0 rounded-full px-2 py-0.5 text-xs font-medium ${badge.cls}`}>
@@ -801,6 +1035,8 @@ function ItemCard(props: {
               {badge.label}
             </span>
           </div>
+
+          {item.info && <ReelDetails info={item.info} />}
 
           {showSteps && <StepTracker item={item} steps={steps} now={now} />}
 
@@ -827,7 +1063,7 @@ function ItemCard(props: {
                 </button>
                 <button
                   type="button"
-                  onClick={() => downloadText(`${baseName(item.file.name)}.txt`, item.prompt ?? "")}
+                  onClick={() => downloadText(`${itemBaseName(item)}.txt`, formatPromptFile(item.prompt ?? "", item.info))}
                   className={`${btnGhost} px-2 py-1 text-xs`}
                 >
                   <Download size={12} /> .txt
@@ -865,11 +1101,69 @@ function ItemCard(props: {
   );
 }
 
-function StepTracker({ item, steps, now }: { item: QueueItem; steps: Step[]; now: number }) {
+function ReelDetails({ info }: { info: ReelInfo }) {
+  const [showCaption, setShowCaption] = useState(false);
+  const fmt = (n?: number) => (typeof n === "number" ? n.toLocaleString("en-US") : null);
+  const stats: [typeof Eye, string, string | null][] = [
+    [Users, "followers", fmt(info.followers)],
+    [Eye, "views", fmt(info.views)],
+    [Heart, "likes", fmt(info.likes)],
+    [MessageCircle, "comments", fmt(info.comments)],
+    [Share2, "shares", fmt(info.shares)],
+    [Bookmark, "saves", fmt(info.saves)],
+    [Calendar, "posted", info.uploadDate ?? null],
+    [Clock, "duration", typeof info.duration === "number" ? `${Math.round(info.duration)}s` : null],
+  ];
+  const shown = stats.filter(([, , v]) => v !== null);
+  const missing = stats.filter(([, label, v]) => v === null && ["followers", "views", "shares"].includes(label)).map(([, l]) => l);
+  return (
+    <div className="mt-2 rounded-lg bg-black/30 px-3 py-2 text-xs">
+      <div className="flex flex-wrap gap-x-3 gap-y-1">
+        {info.account && (
+          <span className="font-medium">
+            @{info.account}
+            {info.accountName && info.accountName !== info.account && (
+              <span className="font-normal text-[var(--muted-foreground)]"> ({info.accountName})</span>
+            )}
+          </span>
+        )}
+        {shown.map(([Icon, label, v]) => (
+          <span key={label} className="inline-flex items-center gap-1 tabular-nums" title={label}>
+            <Icon size={11} className="text-[var(--muted-foreground)]" />
+            {v}
+            <span className="text-[var(--muted-foreground)]">{label}</span>
+          </span>
+        ))}
+      </div>
+      {missing.length > 0 && (
+        <p className="mt-1 text-[11px] text-[var(--muted-foreground)]/80">
+          {missing.join(", ")} not public without login
+        </p>
+      )}
+      {info.description && (
+        <div className="mt-1.5">
+          <button
+            type="button"
+            onClick={() => setShowCaption((s) => !s)}
+            className="inline-flex items-center gap-1 text-[var(--muted-foreground)] hover:text-[var(--foreground)]"
+          >
+            <ChevronDown size={11} className={`transition ${showCaption ? "rotate-180" : ""}`} />
+            {showCaption ? "Hide description" : "Description"}
+          </button>
+          <p className={`mt-1 whitespace-pre-wrap text-[var(--foreground)]/90 ${showCaption ? "" : "line-clamp-1"}`}>
+            {info.description}
+          </p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function StepTracker({ item, steps, now }: { item: QueueItem; steps: UiStep[]; now: number }) {
   const activeIdx = item.step ? steps.indexOf(item.step) : -1;
   const allDone = item.status === "done";
 
-  const stateOf = (s: Step, i: number): "done" | "active" | "failed" | "pending" => {
+  const stateOf = (s: UiStep, i: number): "done" | "active" | "failed" | "pending" => {
     if (allDone || item.stepEnds[s]) return "done";
     if (i === activeIdx) return item.status === "running" ? "active" : item.status === "failed" ? "failed" : "pending";
     return "pending";
@@ -879,6 +1173,10 @@ function StepTracker({ item, steps, now }: { item: QueueItem; steps: Step[]; now
     if (item.status !== "running" || !item.step) return item.status === "running" ? "Starting…" : null;
     const since = item.stepStarts[item.step] ? formatDuration(now - item.stepStarts[item.step]!) : "";
     switch (item.step) {
+      case "fetching":
+        return `Downloading the reel and its stats from ${
+          item.link && detectPlatform(item.link) === "tiktok" ? "TikTok" : "Instagram"
+        } (yt-dlp)… ${since}`;
       case "reading":
         return `Reading the video from your disk… ${item.readPercent ?? 0}%`;
       case "uploading":

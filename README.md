@@ -21,6 +21,33 @@ Video models like Veo 3, Sora 2, and Seedance 2.0 are getting good fast. The bot
 - Defaults to `gemini-4-hydrogen` (free tier); switch to Flash / Flash-Lite, or to paid Pro / Gemini 4 Carbon models
 - One-click handoff to [Seegen.ai](https://seegen.ai) to actually render the video, or copy the prompt anywhere
 
+## TikTok & Instagram links (free, with yt-dlp)
+
+Paste TikTok / Instagram reel links (one or many) in the **Paste links** tab. Each reel is downloaded on your
+computer with [yt-dlp](https://github.com/yt-dlp/yt-dlp) — free, no account — and its prompt `.txt` starts with
+the link and the reel's public details: account, posted date, duration, views, likes, comments, shares, saves
+and description. **Reel stats (.csv)** exports the same details as a spreadsheet.
+
+- Needs Python with yt-dlp: `python -m pip install -U "yt-dlp[default,curl-cffi]"` (the `curl-cffi` extra is
+  required for TikTok), and ffmpeg for Instagram (video and audio come separately).
+- Only works when the app runs locally (`pnpm dev`): browsers can't download from TikTok/Instagram, so the app's
+  `/api/reel` route runs yt-dlp. It only answers requests from `localhost`.
+- What's public without logging in: TikTok gives views, likes, comments, shares and saves; Instagram gives likes
+  and comments. Follower counts aren't available on either, nor Instagram views/shares. Optionally set
+  `YTDLP_COOKIES_FROM_BROWSER=chrome` in `.env.local` to let yt-dlp use your browser's login for reels Instagram
+  hides from logged-out visitors.
+
+## Batch script
+
+```bash
+pnpm batch "path/to/video-folder"            # every video in a folder
+pnpm batch "path/to/links.txt"               # TikTok / Instagram links, one per line
+pnpm batch --enrich "path/to/prompts-folder" # add reel details to prompts of <account>_<shortcode> Instagram files
+```
+
+Writes one `.txt` per video, `ALL_PROMPTS.txt` and `reels.csv`; re-running skips finished items. Put
+`GEMINI_API_KEY=...` in `.env.local`, and add `--model <id>` to pick a model.
+
 ## Run locally
 
 ```bash
