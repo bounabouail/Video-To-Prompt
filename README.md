@@ -18,7 +18,7 @@ Video models like Veo 3, Sora 2, and Seedance 2.0 are getting good fast. The bot
 - Bring-your-own [Gemini API key](https://aistudio.google.com/apikey), stored only in your browser's `localStorage` — no account, no signup, no server
 - Time-coded shot list output (`0–3s: …`, `3–7s: …`) so you can see exactly how the model perceives each beat
 - Dialogue captured verbatim inside the matching beat, never paraphrased, never split across two lines
-- Switch between `gemini-2.5-pro` (best for video) and `gemini-2.5-flash` (faster)
+- Defaults to `gemini-4-hydrogen` (free tier); switch to Flash / Flash-Lite, or to paid Pro / Gemini 4 Carbon models
 - One-click handoff to [Seegen.ai](https://seegen.ai) to actually render the video, or copy the prompt anywhere
 
 ## Run locally
