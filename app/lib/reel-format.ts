@@ -10,6 +10,12 @@ export interface ReelInfo {
   account?: string; // handle, without @
   accountName?: string; // display name
   followers?: number;
+  /** Total posts on the account (Instagram only returns it to logged-in visitors). */
+  postsCount?: number;
+  /** The account's most recent post (YYYY-MM-DD). */
+  latestPostDate?: string;
+  /** Why account stats are missing, when the lookup failed. */
+  accountNote?: string;
   views?: number;
   likes?: number;
   comments?: number;
@@ -61,6 +67,21 @@ function num(n: number | undefined): string {
   return typeof n === "number" ? n.toLocaleString("en-US") : "n/a";
 }
 
+/** Merge account stats (from instaloader) into a reel's details; keeps existing values when the lookup has none. */
+export function withAccountStats(
+  info: ReelInfo,
+  stats: { followers?: number; postsCount?: number; latestPostDate?: string } | null,
+  note?: string,
+): ReelInfo {
+  return {
+    ...info,
+    followers: stats?.followers ?? info.followers,
+    postsCount: stats?.postsCount ?? info.postsCount,
+    latestPostDate: stats?.latestPostDate ?? info.latestPostDate,
+    accountNote: note,
+  };
+}
+
 /** The details block that goes above the prompt in each .txt file. */
 export function formatReelHeader(info: ReelInfo): string {
   const handle = info.account ? `@${info.account}` : "n/a";
@@ -70,6 +91,8 @@ export function formatReelHeader(info: ReelInfo): string {
     `PLATFORM: ${PLATFORM_NAME[info.platform]}`,
     `ACCOUNT: ${handle}${name}`,
     `FOLLOWERS: ${num(info.followers)}`,
+    `ACCOUNT TOTAL POSTS: ${num(info.postsCount)}`,
+    `ACCOUNT LATEST POST: ${info.latestPostDate ?? "n/a"}`,
     `POSTED: ${info.uploadDate ?? "n/a"}`,
     `DURATION: ${typeof info.duration === "number" ? `${Math.round(info.duration)}s` : "n/a"}`,
     `VIEWS: ${num(info.views)}`,
@@ -78,36 +101,123 @@ export function formatReelHeader(info: ReelInfo): string {
     `SHARES: ${num(info.shares)}`,
     `SAVES: ${num(info.saves)}`,
   ];
-  const missing = (["views", "shares", "followers"] as const).filter((k) => info[k] === undefined);
+  const labels: Record<string, string> = { views: "views", shares: "shares", followers: "followers", postsCount: "total posts" };
+  const missing = (["views", "shares", "followers", "postsCount"] as const).filter((k) => info[k] === undefined).map((k) => labels[k]);
   if (missing.length && info.platform !== "other") {
-    lines.push(`NOTE: ${missing.join(", ")} not available — ${PLATFORM_NAME[info.platform]} doesn't expose them to the free method (yt-dlp, no login).`);
+    lines.push(`NOTE: ${missing.join(", ")} not available — ${PLATFORM_NAME[info.platform]} doesn't show them to logged-out visitors (free method).`);
   }
+  if (info.accountNote) lines.push(`ACCOUNT LOOKUP: ${info.accountNote}`);
   lines.push("DESCRIPTION:", info.description?.trim() || "(none)");
   return lines.join("\n");
 }
 
-/** Full contents of one video's .txt file. */
-export function formatPromptFile(prompt: string, info?: ReelInfo): string {
-  if (!info) return `${prompt.trim()}\n`;
-  return `${formatReelHeader(info)}\n\nPROMPT:\n${prompt.trim()}\n`;
+/** Text shown on screen (captions, hooks, CTAs) between `start` and `end` seconds. */
+export interface OnScreenSegment {
+  start: number;
+  end: number;
+  text: string;
+}
+
+/** "0-4s: Do NOT let a tradesman see this.." — one line per caption, like the prompt's time codes. */
+export function formatOnScreenText(segments: OnScreenSegment[]): string {
+  if (!segments.length) return "(no text detected)";
+  return segments.map((s) => `${Math.floor(s.start)}-${Math.max(Math.ceil(s.end), Math.floor(s.start) + 1)}s: ${s.text}`).join("\n");
+}
+
+const ON_SCREEN_MARK = " On-screen text: ";
+const BEAT_RE = /^\s*(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)\s*s\s*:/;
+
+/** Removes on-screen text previously added by promptWithOnScreen (so re-exporting never doubles it). */
+export function stripOnScreen(prompt: string): string {
+  return prompt
+    .split("\n")
+    .map((line) => {
+      const i = line.indexOf(ON_SCREEN_MARK);
+      return BEAT_RE.test(line) && i >= 0 ? line.slice(0, i).trimEnd() : line;
+    })
+    .join("\n");
+}
+
+/**
+ * Adds the on-screen text to each scene of the prompt, by time:
+ *   "0-4s: A worker slides on LED glasses… On-screen text: "Do NOT let a tradesman see this..".
+ * A caption goes into every scene it is visible in; text that falls between scenes goes to the nearest one.
+ */
+export function promptWithOnScreen(prompt: string, segments?: OnScreenSegment[]): string {
+  const clean = stripOnScreen(prompt.trim());
+  if (!segments?.length) return clean;
+  const lines = clean.split("\n");
+  const beats = lines
+    .map((line, idx) => {
+      const m = line.match(BEAT_RE);
+      return m ? { idx, start: Number(m[1]), end: Number(m[2]) } : null;
+    })
+    .filter((b): b is { idx: number; start: number; end: number } => b !== null && b.end > b.start);
+  if (!beats.length) return clean; // no time codes to match against; the ON-SCREEN TEXT block still lists it
+
+  const perBeat = new Map<number, string[]>();
+  const add = (beatIdx: number, text: string) => {
+    const list = perBeat.get(beatIdx) ?? [];
+    if (!list.includes(text)) list.push(text);
+    perBeat.set(beatIdx, list);
+  };
+  for (const seg of segments) {
+    const visible = beats.filter((b) => {
+      const overlap = Math.min(seg.end, b.end) - Math.max(seg.start, b.start);
+      return overlap >= Math.min(0.5, (seg.end - seg.start) / 2);
+    });
+    if (visible.length) {
+      for (const b of visible) add(b.idx, seg.text);
+    } else {
+      const mid = (seg.start + seg.end) / 2;
+      const nearest = beats.reduce((best, b) =>
+        Math.abs((b.start + b.end) / 2 - mid) < Math.abs((best.start + best.end) / 2 - mid) ? b : best,
+      );
+      add(nearest.idx, seg.text);
+    }
+  }
+  return lines
+    .map((line, idx) => {
+      const texts = perBeat.get(idx);
+      if (!texts) return line;
+      const sep = /[.!?"”]$/.test(line.trimEnd()) ? "" : ".";
+      const quote = (t: string) => (t.includes('"') ? `'${t}'` : `"${t}"`);
+      return `${line.trimEnd()}${sep}${ON_SCREEN_MARK}${texts.map(quote).join(", ")}.`;
+    })
+    .join("\n");
+}
+
+/**
+ * Full contents of one video's .txt file: details (links), the on-screen text timeline (when read),
+ * then the prompt with each scene's on-screen text added to it.
+ */
+export function formatPromptFile(prompt: string, info?: ReelInfo, onScreen?: OnScreenSegment[]): string {
+  const parts: string[] = [];
+  if (info) parts.push(formatReelHeader(info));
+  if (onScreen) parts.push(`ON-SCREEN TEXT:\n${formatOnScreenText(onScreen)}`);
+  const body = promptWithOnScreen(prompt, onScreen);
+  if (!parts.length) return `${body}\n`;
+  return `${parts.join("\n\n")}\n\nPROMPT:\n${body}\n`;
 }
 
 /** ALL_PROMPTS.txt: every video's file, each under a title line. */
-export function formatAllPrompts(entries: { title: string; prompt: string; info?: ReelInfo }[]): string {
+export function formatAllPrompts(
+  entries: { title: string; prompt: string; info?: ReelInfo; onScreen?: OnScreenSegment[] }[],
+): string {
   return entries
-    .map((e) => `==================== ${e.title} ====================\n\n${formatPromptFile(e.prompt, e.info)}`)
+    .map((e) => `==================== ${e.title} ====================\n\n${formatPromptFile(e.prompt, e.info, e.onScreen)}`)
     .join("\n\n");
 }
 
-/** Strip a details header (if any) from a saved .txt and return just the prompt. */
+/** Strip a details header (if any) and added on-screen text from a saved .txt; returns the original prompt. */
 export function promptFromFile(text: string): string {
   const i = text.indexOf("\nPROMPT:\n");
-  return (i >= 0 ? text.slice(i + "\nPROMPT:\n".length) : text).trim();
+  return stripOnScreen((i >= 0 ? text.slice(i + "\nPROMPT:\n".length) : text).trim());
 }
 
 const CSV_COLUMNS = [
-  "link", "platform", "account", "account_name", "followers", "posted", "duration_s",
-  "views", "likes", "comments", "shares", "saves", "description", "prompt_file",
+  "link", "platform", "account", "account_name", "followers", "account_total_posts", "account_latest_post", "posted", "duration_s",
+  "views", "likes", "comments", "shares", "saves", "description", "on_screen_text", "prompt_file",
 ] as const;
 
 function csvCell(v: unknown): string {
@@ -116,14 +226,15 @@ function csvCell(v: unknown): string {
 }
 
 /** reels.csv: one row per reel, for sorting/filtering in a spreadsheet. */
-export function formatReelsCsv(rows: { info: ReelInfo; promptFile: string }[]): string {
+export function formatReelsCsv(rows: { info: ReelInfo; promptFile: string; onScreen?: OnScreenSegment[] }[]): string {
   const lines = [CSV_COLUMNS.join(",")];
-  for (const { info, promptFile } of rows) {
+  for (const { info, promptFile, onScreen } of rows) {
     lines.push(
       [
         info.url, PLATFORM_NAME[info.platform], info.account, info.accountName, info.followers,
-        info.uploadDate, info.duration !== undefined ? Math.round(info.duration) : undefined,
-        info.views, info.likes, info.comments, info.shares, info.saves, info.description, promptFile,
+        info.postsCount, info.latestPostDate, info.uploadDate, info.duration !== undefined ? Math.round(info.duration) : undefined,
+        info.views, info.likes, info.comments, info.shares, info.saves, info.description,
+        onScreen?.map((s) => s.text).join(" | "), promptFile,
       ].map(csvCell).join(","),
     );
   }

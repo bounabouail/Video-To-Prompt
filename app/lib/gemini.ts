@@ -6,23 +6,12 @@ import {
   GoogleGenAI,
   MediaResolution,
   createPartFromUri,
-  createUserContent,
+  type Part,
 } from "@google/genai";
 import { VIDEO_TO_PROMPT_INSTRUCTION } from "./prompt-template";
-import { dailyQuotaInfo, dailyQuotaMessage } from "./quota";
+import { ModelKeyPool, needsVideoOnly, runWithFallback, type Attempt } from "./quota";
 
-/** Thrown when the model's daily free quota is used up — retrying won't help until it resets. */
-export class DailyQuotaError extends Error {
-  readonly dailyQuota = true;
-  constructor(message: string) {
-    super(message);
-    this.name = "DailyQuotaError";
-  }
-}
-
-export function isDailyQuotaError(err: unknown): err is DailyQuotaError {
-  return (err as { dailyQuota?: unknown })?.dailyQuota === true;
-}
+export { ModelKeyPool, isAllLimitsError, modelChain } from "./quota";
 
 /** How a video is sent: small files go inline in one request, large ones through the Files API. */
 export type UploadPath = "inline" | "upload";
@@ -38,23 +27,22 @@ export type ProgressEvent =
   | { type: "start"; path: UploadPath }
   /** Entering a step. `percent` is set while reading the file from disk. */
   | { type: "step"; step: Step; percent?: number; checks?: number }
-  /** Gemini returned a transient error; waiting before the next attempt. */
+  /** Gemini returned a transient error; waiting before the next attempt on the same model. */
   | {
       type: "retry";
       status: number;
       attempt: number; // the attempt that will run next
       maxAttempts: number;
       retryAt: number; // epoch ms
+      model?: string;
+      reason?: string;
     }
+  /** Moved to another model or API key because the previous one hit a limit. */
+  | { type: "switch"; from: string; to: string; reason: string }
   | { type: "done" };
 
 const INLINE_MAX_BYTES = 18 * 1024 * 1024; // 18MB safety threshold for inline base64
 const SAMPLING_FPS = 2; // bump from default 1fps so quick cuts and motion aren't undersampled
-
-// Transient Gemini errors: 429 rate limit, 500 internal, 503 overloaded, 504 timeout.
-const RETRYABLE_STATUSES = new Set([429, 500, 503, 504]);
-const MAX_ATTEMPTS = 5;
-const BASE_DELAY_MS = 3000; // 3s, 6s, 12s, 24s between attempts (~45s worst case)
 
 export function uploadPathFor(file: File): UploadPath {
   return file.size <= INLINE_MAX_BYTES ? "inline" : "upload";
@@ -91,82 +79,7 @@ function errorStatus(err: unknown): number | undefined {
   return typeof s === "number" ? s : undefined;
 }
 
-/** Gemini errors arrive as raw JSON in `message`; pull out the human-readable part. */
-function innerMessage(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
-  const jsonStart = raw.indexOf("{");
-  if (jsonStart >= 0) {
-    try {
-      const parsed = JSON.parse(raw.slice(jsonStart));
-      const msg = parsed?.error?.message;
-      if (typeof msg === "string" && msg) return msg;
-    } catch {
-      // not JSON — fall through
-    }
-  }
-  return raw;
-}
-
-function friendlyError(err: unknown, model: string, attempts: number): Error {
-  const status = errorStatus(err);
-  const tried = attempts > 1 ? ` (tried ${attempts} times)` : "";
-  if (status === 503) {
-    return new Error(
-      `${model} is overloaded right now${tried}. This is on Google's side and usually clears up in a few minutes — try again shortly, or pick another free model in Settings.`,
-    );
-  }
-  if (status === 429) {
-    return new Error(
-      `Rate limit reached for ${model}${tried}. Free-tier keys have per-minute and daily limits — wait a bit, or pick another model in Settings. Details: ${innerMessage(err)}`,
-    );
-  }
-  if (status === 404) {
-    return new Error(`${model} isn't available for your API key. Pick another model in Settings. Details: ${innerMessage(err)}`);
-  }
-  return new Error(innerMessage(err));
-}
-
-async function withRetry<T>(
-  fn: () => Promise<T>,
-  opts: {
-    model: string;
-    signal?: AbortSignal;
-    onProgress?: (e: ProgressEvent) => void;
-    resume: ProgressEvent;
-  },
-): Promise<T> {
-  const { model, signal, onProgress, resume } = opts;
-  for (let attempt = 1; ; attempt++) {
-    if (signal?.aborted) throw abortError();
-    try {
-      return await fn();
-    } catch (err) {
-      if (signal?.aborted || isAbortError(err)) throw abortError();
-      const status = errorStatus(err);
-      const quota = dailyQuotaInfo(status, err instanceof Error ? err.message : String(err));
-      if (quota) throw new DailyQuotaError(dailyQuotaMessage(model, quota));
-      if (status === undefined || !RETRYABLE_STATUSES.has(status) || attempt >= MAX_ATTEMPTS) {
-        throw friendlyError(err, model, attempt);
-      }
-      const delay = BASE_DELAY_MS * 2 ** (attempt - 1) + Math.random() * 1000;
-      onProgress?.({
-        type: "retry",
-        status,
-        attempt: attempt + 1,
-        maxAttempts: MAX_ATTEMPTS,
-        retryAt: Date.now() + delay,
-      });
-      await sleep(delay, signal);
-      onProgress?.(resume);
-    }
-  }
-}
-
-function fileToBase64(
-  file: File,
-  onPercent: (p: number) => void,
-  signal?: AbortSignal,
-): Promise<string> {
+function fileToBase64(file: File, onPercent: (p: number) => void, signal?: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     const onAbort = () => reader.abort();
@@ -199,9 +112,7 @@ async function pollUntilActive(
     const f = await ai.files.get({ name, config: { abortSignal: signal } });
     onCheck(++checks);
     if (f.state === FileState.ACTIVE) return f;
-    if (f.state === FileState.FAILED) {
-      throw new Error("Gemini failed to process the uploaded video.");
-    }
+    if (f.state === FileState.FAILED) throw new Error("Gemini failed to process the uploaded video.");
     await sleep(2500, signal);
   }
   throw new Error("Timed out waiting for Gemini to process the video.");
@@ -213,92 +124,83 @@ function extractText(response: { text?: string | null }): string {
   return txt.trim();
 }
 
+/**
+ * Writes the prompt for one video. Uses the pool's best model/key and moves on to the next
+ * key or free model when one hits its limit. Returns the prompt and the model that wrote it.
+ */
 export async function generatePromptFromVideo(opts: {
   file: File;
-  apiKey: string;
-  model: string;
+  pool: ModelKeyPool;
   signal?: AbortSignal;
   onProgress?: (e: ProgressEvent) => void;
-}): Promise<string> {
-  const { file, apiKey, model, signal, onProgress } = opts;
-  if (!apiKey) throw new Error("Missing Gemini API key. Open Settings to add one.");
+  /** A copy of the video without audio, for models that refuse audio (Gemma). Omit to skip those models. */
+  getVideoOnly?: () => Promise<File>;
+}): Promise<{ text: string; model: string; videoOnly: boolean }> {
+  const { file, pool, signal, onProgress, getVideoOnly } = opts;
+  if (!pool.keys.length) throw new Error("Missing Gemini API key. Open Settings to add one.");
+  if (!getVideoOnly) for (const m of pool.models) if (needsVideoOnly(m)) pool.blockModel(m, Infinity, "needs the app running locally");
 
-  const ai = new GoogleGenAI({ apiKey });
   const path = uploadPathFor(file);
   onProgress?.({ type: "start", path });
-  const config = { mediaResolution: MediaResolution.MEDIA_RESOLUTION_HIGH, abortSignal: signal };
+
+  // Inline: read the file once, reuse it for every model/key. Upload: one upload per key (files belong to a project).
+  let fullBase64: string | null = null;
+  let mutedBase64: string | null = null;
+  let mutedFile: File | null = null;
+  const uploads = new Map<string, Part>();
 
   if (path === "inline") {
     onProgress?.({ type: "step", step: "reading", percent: 0 });
-    const base64 = await fileToBase64(
-      file,
-      (percent) => onProgress?.({ type: "step", step: "reading", percent }),
-      signal,
-    );
-    const generating: ProgressEvent = { type: "step", step: "generating" };
-    onProgress?.(generating);
-    const result = await withRetry(
-      () =>
-        ai.models.generateContent({
-          model,
-          config,
-          contents: [
-            {
-              role: "user",
-              parts: [
-                {
-                  inlineData: { mimeType: file.type || "video/mp4", data: base64 },
-                  videoMetadata: { fps: SAMPLING_FPS },
-                },
-                { text: VIDEO_TO_PROMPT_INSTRUCTION },
-              ],
-            },
-          ],
-        }),
-      { model, signal, onProgress, resume: generating },
-    );
-    onProgress?.({ type: "done" });
-    return extractText(result);
+    fullBase64 = await fileToBase64(file, (percent) => onProgress?.({ type: "step", step: "reading", percent }), signal);
   }
 
-  const uploading: ProgressEvent = { type: "step", step: "uploading" };
-  onProgress?.(uploading);
-  const uploaded = await withRetry(
-    () =>
-      ai.files.upload({
-        file,
-        config: { mimeType: file.type || "video/mp4", abortSignal: signal },
-      }),
-    { model, signal, onProgress, resume: uploading },
-  );
+  const videoPartFor = async (a: Attempt, ai: GoogleGenAI): Promise<Part> => {
+    const muted = needsVideoOnly(a.model);
+    if (muted && !mutedFile) mutedFile = await getVideoOnly!();
+    const src = muted ? mutedFile! : file;
+    if (path === "inline") {
+      if (muted && !mutedBase64) mutedBase64 = await fileToBase64(src, () => {}, signal);
+      const data = muted ? mutedBase64! : fullBase64!;
+      return { inlineData: { mimeType: src.type || "video/mp4", data }, videoMetadata: { fps: SAMPLING_FPS } };
+    }
+    const cacheKey = `${a.keyIndex}|${muted}`;
+    const cached = uploads.get(cacheKey);
+    if (cached) return cached;
+    onProgress?.({ type: "step", step: "uploading" });
+    const uploaded = await ai.files.upload({ file: src, config: { mimeType: src.type || "video/mp4", abortSignal: signal } });
+    if (!uploaded.name) throw new Error("Upload returned no file name.");
+    onProgress?.({ type: "step", step: "processing", checks: 0 });
+    const ready = await pollUntilActive(ai, uploaded.name, (checks) => onProgress?.({ type: "step", step: "processing", checks }), signal);
+    if (!ready.uri || !ready.mimeType) throw new Error("Uploaded file is missing uri or mimeType.");
+    const part = createPartFromUri(ready.uri, ready.mimeType);
+    part.videoMetadata = { fps: SAMPLING_FPS };
+    uploads.set(cacheKey, part);
+    return part;
+  };
 
-  onProgress?.({ type: "step", step: "processing", checks: 0 });
-  const name = uploaded.name;
-  if (!name) throw new Error("Upload returned no file name.");
-  const ready = await pollUntilActive(
-    ai,
-    name,
-    (checks) => onProgress?.({ type: "step", step: "processing", checks }),
-    signal,
-  );
-  if (!ready.uri || !ready.mimeType) {
-    throw new Error("Uploaded file is missing uri or mimeType.");
-  }
-
-  const videoPart = createPartFromUri(ready.uri, ready.mimeType);
-  videoPart.videoMetadata = { fps: SAMPLING_FPS };
-
-  const generating: ProgressEvent = { type: "step", step: "generating" };
-  onProgress?.(generating);
-  const result = await withRetry(
-    () =>
-      ai.models.generateContent({
-        model,
-        config,
-        contents: createUserContent([videoPart, VIDEO_TO_PROMPT_INSTRUCTION]),
-      }),
-    { model, signal, onProgress, resume: generating },
-  );
+  const { value: text, attempt } = await runWithFallback({
+    pool,
+    getStatus: errorStatus,
+    isAbort: (e) => !!signal?.aborted || isAbortError(e),
+    sleep: (ms) => sleep(ms, signal),
+    onEvent: (e) =>
+      onProgress?.(
+        e.type === "retry"
+          ? { type: "retry", status: e.status, attempt: e.attempt, maxAttempts: e.maxAttempts, retryAt: e.retryAt, model: e.model, reason: e.reason }
+          : e,
+      ),
+    run: async (a) => {
+      const ai = new GoogleGenAI({ apiKey: a.key });
+      const videoPart = await videoPartFor(a, ai);
+      onProgress?.({ type: "step", step: "generating" });
+      const result = await ai.models.generateContent({
+        model: a.model,
+        config: { mediaResolution: MediaResolution.MEDIA_RESOLUTION_HIGH, abortSignal: signal },
+        contents: [{ role: "user", parts: [videoPart, { text: VIDEO_TO_PROMPT_INSTRUCTION }] }],
+      });
+      return extractText(result);
+    },
+  });
   onProgress?.({ type: "done" });
-  return extractText(result);
+  return { text, model: attempt.model, videoOnly: needsVideoOnly(attempt.model) };
 }

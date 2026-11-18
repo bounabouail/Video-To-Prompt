@@ -32,10 +32,55 @@ and description. **Reel stats (.csv)** exports the same details as a spreadsheet
   required for TikTok), and ffmpeg for Instagram (video and audio come separately).
 - Only works when the app runs locally (`pnpm dev`): browsers can't download from TikTok/Instagram, so the app's
   `/api/reel` route runs yt-dlp. It only answers requests from `localhost`.
-- What's public without logging in: TikTok gives views, likes, comments, shares and saves; Instagram gives likes
-  and comments. Follower counts aren't available on either, nor Instagram views/shares. Optionally set
+- Instagram account stats — **followers** and the account's **latest post date** — come from
+  [instaloader](https://github.com/instaloader/instaloader): `python -m pip install -U instaloader`. Looked up once
+  per account; if Instagram rate-limits the lookup, the reel is still processed and the lines say `n/a`.
+- What's public without logging in: TikTok gives views, likes, comments, shares and saves; Instagram gives likes,
+  comments, followers and the latest post date. Not available: TikTok followers, Instagram views/shares, and an
+  account's total post count or first post date (that would mean paging through the whole feed). Optionally set
   `YTDLP_COOKIES_FROM_BROWSER=chrome` in `.env.local` to let yt-dlp use your browser's login for reels Instagram
   hides from logged-out visitors.
+
+## On-screen text (free, offline)
+
+Captions, hooks and CTAs burned into the video are read with [RapidOCR](https://github.com/RapidAI/RapidOCR) on
+your computer and added to each `.txt` as timed lines, plus an `on_screen_text` column in `reels.csv`:
+
+```
+ON-SCREEN TEXT:
+0-4s: Do NOT let a tradesman see this..
+12-14s: Comment "Handy" to get yours!
+```
+
+Tools: Python with `python -m pip install -U rapidocr onnxruntime`, and ffmpeg. It samples 1 frame per second,
+skips frames that didn't change, and runs **at the same time as Gemini**, so it adds no waiting. In the app it needs
+`pnpm dev` (local); in the script turn it off with `--no-ocr`.
+
+## Speed
+
+- 2 videos are processed at once (script: `--parallel N`, up to 4).
+- Account stats and on-screen text run alongside Gemini instead of before it.
+- Per-minute limits wait exactly as long as Gemini asks; overloaded models are left after 2 tries.
+
+## Limits, backup keys and auto-switch
+
+Free Gemini models have per-minute and per-day limits. The app and the batch script handle them automatically:
+
+| What happens | What it does |
+|---|---|
+| 503 "high demand" | retries twice, then moves to the next model |
+| 429 per-minute limit | waits as long as Gemini asks ("retry in 21s"), then retries |
+| 429 daily free limit | moves to your **next API key**, then (with auto-switch) the **next free model** |
+| key rejected / model unavailable | skips it and continues |
+| everything exhausted | pauses with the time the first limit resets; re-run to continue |
+
+- **Several keys:** in Settings, one per line; for the script, `GEMINI_API_KEYS=key1,key2` in `.env.local`.
+  Limits are per Google Cloud project, so keys from the same project share one quota. Check Google's API terms
+  before pooling free-tier projects to raise limits; a paid key as backup is the straightforward way.
+- **Auto-switch** (on by default; `--no-switch` in the script): `gemini-4-hydrogen → gemini-3.8-flash →
+  gemini-3.5-flash-lite → gemma-4-31b-it`. Gemma 4 runs on the same key with a much larger free daily quota, but
+  it refuses audio, so it gets a muted copy (made locally with ffmpeg): its prompts describe the picture only — no
+  dialogue or music. Each prompt card (and the script log) says which model wrote it.
 
 ## Batch script
 
@@ -46,7 +91,9 @@ pnpm batch --enrich "path/to/prompts-folder" # add reel details to prompts of <a
 ```
 
 Writes one `.txt` per video, `ALL_PROMPTS.txt` and `reels.csv`; re-running skips finished items. Put
-`GEMINI_API_KEY=...` in `.env.local`, and add `--model <id>` to pick a model.
+`GEMINI_API_KEY=...` (or `GEMINI_API_KEYS=key1,key2`) in `.env.local`; `--model <id>` picks the first model,
+`--no-switch` stays on it, `--parallel N` sets how many videos run at once, `--no-ocr` skips on-screen text.
+`--enrich` also adds on-screen text when the original video sits next to the prompts folder.
 
 ## Run locally
 

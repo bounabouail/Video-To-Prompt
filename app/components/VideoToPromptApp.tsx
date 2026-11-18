@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   Bookmark,
   Calendar,
+  CalendarClock,
   Check,
   ChevronDown,
   Circle,
@@ -14,6 +15,7 @@ import {
   ExternalLink,
   Eye,
   Heart,
+  LayoutGrid,
   Link2,
   Loader2,
   MessageCircle,
@@ -46,7 +48,9 @@ import {
   STEPS_BY_PATH,
   generatePromptFromVideo,
   isAbortError,
-  isDailyQuotaError,
+  ModelKeyPool,
+  isAllLimitsError,
+  modelChain,
   uploadPathFor,
   type ProgressEvent,
   type Step,
@@ -55,18 +59,24 @@ import {
 import {
   DEFAULT_MODEL,
   SUPPORTED_MODELS,
-  loadApiKey,
+  loadApiKeys,
+  loadAutoSwitch,
   loadModel,
-  saveApiKey,
+  saveApiKeys,
+  saveAutoSwitch,
   saveModel,
 } from "../lib/storage";
 import {
   detectPlatform,
   extractLinks,
   formatAllPrompts,
+  formatOnScreenText,
   formatPromptFile,
   formatReelsCsv,
+  promptWithOnScreen,
   idFromUrl,
+  withAccountStats,
+  type OnScreenSegment,
   type ReelInfo,
 } from "../lib/reel-format";
 import { ApiKeyDialog } from "./ApiKeyDialog";
@@ -81,7 +91,11 @@ const GITHUB_URL = "https://github.com/imooooc/video-to-prompt";
 
 const VIDEO_EXTENSIONS = [".mp4", ".mov", ".webm", ".avi", ".wmv", ".3gp", ".mkv", ".mpeg", ".mpg", ".flv"];
 const MAX_BYTES = 1.9 * 1024 * 1024 * 1024; // 1.9GB — Gemini free tier hard limit is 2GB
-const PAUSE_BETWEEN_MS = 1500; // small gap between videos to stay under free-tier per-minute limits
+// Per-minute limits are handled by waiting exactly as long as Gemini asks (app/lib/quota.ts),
+// so only a short gap between videos is needed.
+const PAUSE_BETWEEN_MS = 500;
+/** Videos processed at the same time. Free-tier per-minute limits make more than 2 counterproductive. */
+const PARALLEL = 2;
 
 // ---------- helpers ----------
 
@@ -127,10 +141,11 @@ function seegenLink(prompt: string): string {
 }
 
 /** Steps shown in the UI: the Gemini steps, plus downloading the reel for link items. */
-type UiStep = Step | "fetching";
+type UiStep = Step | "fetching" | "profile";
 
 const STEP_LABEL: Record<UiStep, string> = {
   fetching: "Download reel",
+  profile: "Account stats",
   reading: "Read video",
   uploading: "Upload to Gemini",
   processing: "Gemini processing",
@@ -153,6 +168,8 @@ interface RetryInfo {
   attempt: number;
   maxAttempts: number;
   retryAt: number;
+  model?: string;
+  reason?: string;
 }
 
 interface QueueItem {
@@ -179,6 +196,24 @@ interface QueueItem {
   finishedAt?: number;
   prompt?: string;
   error?: string;
+  /** Model that wrote the prompt. */
+  model?: string;
+  /** True when the model only saw the picture (Gemma: no dialogue/music). */
+  videoOnly?: boolean;
+  /** Latest automatic model/key switch, e.g. "gemini-4-hydrogen → gemini-3.8-flash: daily free limit reached". */
+  switchNote?: string;
+  /** Work that runs alongside Gemini: account stats (Instagram) and on-screen text (OCR). */
+  side?: Partial<Record<SideTaskName, SideTask>>;
+  /** Text shown on screen, read with local OCR. */
+  onScreen?: OnScreenSegment[];
+}
+
+type SideTaskName = "account" | "ocr";
+interface SideTask {
+  state: "running" | "done" | "failed";
+  startedAt: number;
+  endedAt?: number;
+  note?: string;
 }
 
 function freshRunState(): Partial<QueueItem> {
@@ -194,10 +229,14 @@ function freshRunState(): Partial<QueueItem> {
     finishedAt: undefined,
     prompt: undefined,
     error: undefined,
+    model: undefined,
+    videoOnly: undefined,
+    switchNote: undefined,
+    side: undefined, // on-screen text is kept: same video, same text
   };
 }
 
-type UiEvent = ProgressEvent | { type: "step"; step: "fetching"; percent?: undefined; checks?: undefined };
+type UiEvent = ProgressEvent | { type: "step"; step: "fetching" | "profile"; percent?: undefined; checks?: undefined };
 
 function applyEvent(item: QueueItem, ev: UiEvent, now: number): QueueItem {
   switch (ev.type) {
@@ -218,8 +257,10 @@ function applyEvent(item: QueueItem, ev: UiEvent, now: number): QueueItem {
       return {
         ...item,
         attempt: ev.attempt,
-        retry: { status: ev.status, attempt: ev.attempt, maxAttempts: ev.maxAttempts, retryAt: ev.retryAt },
+        retry: { status: ev.status, attempt: ev.attempt, maxAttempts: ev.maxAttempts, retryAt: ev.retryAt, model: ev.model, reason: ev.reason },
       };
+    case "switch":
+      return { ...item, retry: undefined, attempt: 1, switchNote: `${ev.from} → ${ev.to} (${ev.reason})` };
     case "done":
       return {
         ...item,
@@ -231,7 +272,24 @@ function applyEvent(item: QueueItem, ev: UiEvent, now: number): QueueItem {
 }
 
 function stepsFor(item: QueueItem): UiStep[] {
-  return item.link ? ["fetching", ...STEPS_BY_PATH[item.path]] : STEPS_BY_PATH[item.path];
+  if (!item.link) return STEPS_BY_PATH[item.path];
+  return ["fetching", ...STEPS_BY_PATH[item.path]];
+}
+
+/** Followers / latest post / total posts for an Instagram account, via the local /api/profile route. */
+async function fetchAccountStats(
+  username: string,
+  signal: AbortSignal,
+): Promise<{ followers?: number; postsCount?: number; latestPostDate?: string }> {
+  const res = await fetch("/api/profile", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ username }),
+    signal,
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || `Account lookup failed (HTTP ${res.status}).`);
+  return body;
 }
 
 const PLATFORM_LABEL = { tiktok: "TikTok", instagram: "Instagram", other: "Link" } as const;
@@ -260,6 +318,15 @@ function decodeReelInfo(header: string | null): ReelInfo | undefined {
   }
 }
 
+/** On-screen text (captions, hooks, CTAs) via the local /api/ocr route (RapidOCR, offline). */
+async function readOnScreen(file: File, signal: AbortSignal): Promise<OnScreenSegment[]> {
+  const res = await fetch("/api/ocr", { method: "POST", body: file, signal });
+  const body = await res.json().catch(() => ({}));
+  if (res.status === 404 || res.status === 405) throw new Error("needs the app running on your computer (pnpm dev)");
+  if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+  return body.segments ?? [];
+}
+
 /** Downloads a TikTok / Instagram reel through the app's local /api/reel route (yt-dlp). */
 async function fetchReel(url: string, signal: AbortSignal): Promise<{ file: File; info?: ReelInfo }> {
   const res = await fetch("/api/reel", {
@@ -286,11 +353,25 @@ async function fetchReel(url: string, signal: AbortSignal): Promise<{ file: File
   return { file: new File([blob], name, { type: "video/mp4" }), info };
 }
 
+/** The same video without audio (for Gemma), made by ffmpeg through the local /api/video-only route. */
+async function muteVideo(file: File, signal: AbortSignal): Promise<File> {
+  const res = await fetch("/api/video-only", { method: "POST", body: file, signal });
+  if (!res.ok) {
+    const msg = (await res.json().catch(() => ({}))).error ?? `HTTP ${res.status}`;
+    // status 404 → treated as "model not available here", so the fallback skips Gemma and moves on.
+    throw Object.assign(new Error(`picture-only copy unavailable (${msg}); this model is not supported here`), { status: 404 });
+  }
+  return new File([await res.blob()], file.name.replace(/(\.[^.]+)?$/, "_noaudio.mp4"), { type: "video/mp4" });
+}
+
 // ---------- component ----------
 
 export function VideoToPromptApp() {
-  const [apiKey, setApiKey] = useState("");
+  const [apiKeys, setApiKeys] = useState<string[]>([]);
   const [model, setModel] = useState(DEFAULT_MODEL);
+  const [autoSwitch, setAutoSwitch] = useState(true);
+  // Remembers which model/key pairs hit a limit during this session, so later videos skip them.
+  const poolRef = useRef<{ sig: string; pool: ModelKeyPool } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [hydrated, setHydrated] = useState(false);
 
@@ -320,8 +401,9 @@ export function VideoToPromptApp() {
   );
 
   useEffect(() => {
-    setApiKey(loadApiKey());
+    setApiKeys(loadApiKeys());
     setModel(loadModel());
+    setAutoSwitch(loadAutoSwitch());
     setHydrated(true);
   }, []);
 
@@ -437,10 +519,14 @@ export function VideoToPromptApp() {
 
   const startRunner = useCallback(async () => {
     if (runningRef.current) return;
-    if (!apiKey) {
+    if (!apiKeys.length) {
       setSettingsOpen(true);
       return;
     }
+    // Keep the pool (and what it learned about limits) unless the settings changed.
+    const sig = JSON.stringify([apiKeys, model, autoSwitch]);
+    if (poolRef.current?.sig !== sig) poolRef.current = { sig, pool: new ModelKeyPool(modelChain(model, autoSwitch), apiKeys) };
+    const pool = poolRef.current.pool;
     const controller = new AbortController();
     abortRef.current = controller;
     runningRef.current = true;
@@ -448,76 +534,127 @@ export function VideoToPromptApp() {
     setNotice(null);
     setRunStartedAt(Date.now());
     setNow(Date.now());
-    try {
-      let first = true;
-      while (!controller.signal.aborted) {
-        const next = itemsRef.current.find((it) => it.status === "queued");
-        if (!next) break;
-        if (!first) {
-          await new Promise((r) => setTimeout(r, PAUSE_BETWEEN_MS));
-          if (controller.signal.aborted) break;
+    const signal = controller.signal;
+    let outOfQuota = false;
+
+    /** Runs a side task (account stats / OCR) next to Gemini, showing its own timer; never throws. */
+    const side = async <T,>(id: string, name: SideTaskName, fn: () => Promise<T>): Promise<T | undefined> => {
+      const startedAt = Date.now();
+      const set = (t: SideTask) => patch(id, (it) => ({ ...it, side: { ...it.side, [name]: t } }));
+      set({ state: "running", startedAt });
+      try {
+        const v = await fn();
+        set({ state: "done", startedAt, endedAt: Date.now() });
+        return v;
+      } catch (e) {
+        if (!(signal.aborted || isAbortError(e))) {
+          set({ state: "failed", startedAt, endedAt: Date.now(), note: e instanceof Error ? e.message : String(e) });
         }
-        first = false;
-        const id = next.id;
-        patch(id, { ...freshRunState(), status: "running", startedAt: Date.now() });
-        try {
-          let file = next.file;
-          if (next.link) {
-            if (!file) {
-              patch(id, (it) => applyEvent(it, { type: "step", step: "fetching" }, Date.now()));
-              const reel = await fetchReel(next.link, controller.signal);
-              file = reel.file;
-              const previewUrl = URL.createObjectURL(file);
-              patch(id, {
-                file,
-                previewUrl,
-                info: reel.info,
-                name: reel.info?.account ? `@${reel.info.account} · ${linkLabel(next.link)}` : next.name,
-                path: uploadPathFor(file),
-              });
-            } else {
-              // Already downloaded on an earlier run (regenerate / retry): no need to fetch again.
-              const t = Date.now();
-              patch(id, (it) => ({ ...it, stepStarts: { ...it.stepStarts, fetching: t }, stepEnds: { ...it.stepEnds, fetching: t } }));
-            }
+        return undefined;
+      }
+    };
+
+    const processItem = async (next: QueueItem) => {
+      const id = next.id;
+      patch(id, { ...freshRunState(), status: "running", startedAt: Date.now() });
+      try {
+        let file = next.file;
+        if (next.link) {
+          if (!file) {
+            patch(id, (it) => applyEvent(it, { type: "step", step: "fetching" }, Date.now()));
+            const reel = await fetchReel(next.link, signal);
+            file = reel.file;
+            patch(id, {
+              file,
+              previewUrl: URL.createObjectURL(file),
+              info: reel.info,
+              name: reel.info?.account ? `@${reel.info.account} · ${linkLabel(next.link)}` : next.name,
+              path: uploadPathFor(file),
+            });
+          } else {
+            // Already downloaded on an earlier run (regenerate / retry): no need to fetch again.
+            const t = Date.now();
+            patch(id, (it) => ({ ...it, stepStarts: { ...it.stepStarts, fetching: t }, stepEnds: { ...it.stepEnds, fetching: t } }));
           }
-          if (!file) throw new Error("No video to process.");
-          const text = await generatePromptFromVideo({
-            file,
-            apiKey,
-            model,
-            signal: controller.signal,
-            onProgress: (ev) => patch(id, (it) => applyEvent(it, ev, Date.now())),
-          });
-          patch(id, { status: "done", prompt: text, finishedAt: Date.now(), retry: undefined });
-        } catch (e) {
-          // Daily quota used up: every remaining video would fail the same way on this
-          // model, so pause the whole queue (this video included) instead of burning through it.
-          if (isDailyQuotaError(e)) {
-            patch(id, { status: "stopped", finishedAt: Date.now(), retry: undefined });
+        }
+        if (!file) throw new Error("No video to process.");
+        const videoFile = file;
+        const cur = itemsRef.current.find((it) => it.id === id);
+
+        // Side tasks run at the same time as Gemini, so they add no waiting time.
+        const account = cur?.info?.platform === "instagram" && cur.info.account && cur.info.followers === undefined
+          ? side(id, "account", () => fetchAccountStats(cur.info!.account!, signal)).then((stats) =>
+              patch(id, (it) => ({
+                ...it,
+                info: it.info ? withAccountStats(it.info, stats ?? null, stats ? undefined : it.side?.account?.note) : it.info,
+              })),
+            )
+          : Promise.resolve();
+        const ocr = cur?.onScreen
+          ? Promise.resolve()
+          : side(id, "ocr", () => readOnScreen(videoFile, signal)).then((segs) => segs && patch(id, { onScreen: segs }));
+
+        const result = await generatePromptFromVideo({
+          file: videoFile,
+          pool,
+          signal,
+          onProgress: (ev) => patch(id, (it) => applyEvent(it, ev, Date.now())),
+          getVideoOnly: () => muteVideo(videoFile, signal),
+        });
+        await Promise.all([account, ocr]);
+        patch(id, {
+          status: "done",
+          prompt: result.text,
+          model: result.model,
+          videoOnly: result.videoOnly,
+          finishedAt: Date.now(),
+          retry: undefined,
+        });
+      } catch (e) {
+        // Every model and key is out of quota: the remaining videos would fail the same way,
+        // so pause the whole queue (this video included) instead of burning through it.
+        if (isAllLimitsError(e)) {
+          patch(id, { status: "stopped", finishedAt: Date.now(), retry: undefined });
+          if (!outOfQuota) {
+            outOfQuota = true;
             mutate((prev) => prev.map((it) => (it.status === "queued" ? { ...it, status: "stopped" } : it)));
             const waiting = itemsRef.current.filter((it) => it.status === "stopped").length;
             setNotice(
-              `${e.message} Paused with ${waiting} video${waiting === 1 ? "" : "s"} still to do — change the model in Settings, then press Generate.`,
+              `${(e as Error).message} Paused with ${waiting} video${waiting === 1 ? "" : "s"} still to do — add another key or turn on auto-switch in Settings, or try again later, then press Generate.`,
             );
-            break;
           }
-          const stopped = controller.signal.aborted || isAbortError(e);
-          patch(id, {
-            status: stopped ? "stopped" : "failed",
-            error: stopped ? undefined : e instanceof Error ? e.message : String(e),
-            finishedAt: Date.now(),
-            retry: undefined,
-          });
+          return;
         }
+        const stopped = signal.aborted || isAbortError(e);
+        patch(id, {
+          status: stopped ? "stopped" : "failed",
+          error: stopped ? undefined : e instanceof Error ? e.message : String(e),
+          finishedAt: Date.now(),
+          retry: undefined,
+        });
       }
+    };
+
+    // Several workers, each taking the next queued video (items queued mid-run are picked up too).
+    const worker = async (w: number) => {
+      if (w > 0) await new Promise((r) => setTimeout(r, w * 1500)); // stagger the first requests
+      while (!signal.aborted && !outOfQuota) {
+        const next = itemsRef.current.find((it) => it.status === "queued");
+        if (!next) break;
+        await processItem(next); // marks it "running" synchronously, so the other worker skips it
+        if (!signal.aborted && !outOfQuota) await new Promise((r) => setTimeout(r, PAUSE_BETWEEN_MS));
+      }
+    };
+
+    try {
+      await Promise.all(Array.from({ length: PARALLEL }, (_, w) => worker(w)));
     } finally {
       runningRef.current = false;
       abortRef.current = null;
       setRunning(false);
       setNow(Date.now());
     }
-  }, [apiKey, model, patch, mutate]);
+  }, [apiKeys, model, autoSwitch, patch, mutate]);
 
   const queueAndRun = useCallback(
     (pred: (it: QueueItem) => boolean) => {
@@ -538,12 +675,13 @@ export function VideoToPromptApp() {
       .filter((it) => it.startedAt && it.finishedAt)
       .map((it) => it.finishedAt! - it.startedAt!);
     const avg = durations.length ? durations.reduce((a, b) => a + b, 0) / durations.length : null;
-    const current = items.find((it) => it.status === "running");
+    const runningItems = items.filter((it) => it.status === "running");
     const queued = count("queued");
     let eta: number | null = null;
     if (avg !== null && running) {
-      const currentLeft = current?.startedAt ? Math.max(0, avg - (now - current.startedAt)) : 0;
-      eta = currentLeft + queued * (avg + PAUSE_BETWEEN_MS);
+      // PARALLEL videos run at once, so the remaining work is shared between the workers.
+      const runningLeft = runningItems.reduce((sum, it) => sum + (it.startedAt ? Math.max(0, avg - (now - it.startedAt)) : avg), 0);
+      eta = (runningLeft + queued * (avg + PAUSE_BETWEEN_MS)) / PARALLEL;
     }
     return {
       total: items.length,
@@ -551,7 +689,8 @@ export function VideoToPromptApp() {
       failed: count("failed"),
       queued,
       stopped: count("stopped"),
-      current,
+      current: runningItems[0],
+      runningItems,
       avg,
       eta,
     };
@@ -559,11 +698,16 @@ export function VideoToPromptApp() {
 
   const doneItems = useMemo(() => items.filter((it) => it.status === "done" && it.prompt), [items]);
   const allText = useMemo(
-    () => formatAllPrompts(doneItems.map((it) => ({ title: itemBaseName(it), prompt: it.prompt!, info: it.info }))),
+    () =>
+      formatAllPrompts(
+        doneItems.map((it) => ({ title: itemBaseName(it), prompt: it.prompt!, info: it.info, onScreen: it.onScreen })),
+      ),
     [doneItems],
   );
   const csvText = useMemo(() => {
-    const rows = doneItems.filter((it) => it.info).map((it) => ({ info: it.info!, promptFile: `${itemBaseName(it)}.txt` }));
+    const rows = doneItems
+      .filter((it) => it.info)
+      .map((it) => ({ info: it.info!, promptFile: `${itemBaseName(it)}.txt`, onScreen: it.onScreen }));
     return rows.length ? formatReelsCsv(rows) : "";
   }, [doneItems]);
   const linksInText = useMemo(() => extractLinks(linkText).links.length, [linkText]);
@@ -575,7 +719,9 @@ export function VideoToPromptApp() {
     setTimeout(() => setCopiedAll(false), 1500);
   }, [allText]);
 
-  const modelLabel = SUPPORTED_MODELS.find((m) => m.id === model)?.label.split(" — ")[0] ?? model;
+  const modelLabel = `${SUPPORTED_MODELS.find((m) => m.id === model)?.label.split(" — ")[0] ?? model}${
+    autoSwitch ? " + auto-switch" : ""
+  }${apiKeys.length > 1 ? ` · ${apiKeys.length} keys` : ""}`;
   const single = items.length === 1;
   const pendingCount = stats.queued + stats.stopped;
 
@@ -723,7 +869,7 @@ export function VideoToPromptApp() {
             </div>
           )}
 
-          {hydrated && !apiKey && (
+          {hydrated && !apiKeys.length && (
             <div className="mt-4 rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm">
               <span className="text-amber-200">You&apos;ll need a free Gemini API key to generate prompts. </span>
               <button
@@ -786,14 +932,17 @@ export function VideoToPromptApp() {
 
       <ApiKeyDialog
         open={settingsOpen}
-        initialApiKey={apiKey}
+        initialApiKeys={apiKeys}
         initialModel={model}
+        initialAutoSwitch={autoSwitch}
         onClose={() => setSettingsOpen(false)}
-        onSave={(k, m) => {
-          saveApiKey(k);
+        onSave={(keys, m, auto) => {
+          saveApiKeys(keys);
           saveModel(m);
-          setApiKey(k);
+          saveAutoSwitch(auto);
+          setApiKeys(keys);
           setModel(m);
+          setAutoSwitch(auto);
           setSettingsOpen(false);
         }}
       />
@@ -815,6 +964,7 @@ function SummaryPanel(props: {
     queued: number;
     stopped: number;
     current?: QueueItem;
+    runningItems: QueueItem[];
     avg: number | null;
     eta: number | null;
   };
@@ -861,7 +1011,7 @@ function SummaryPanel(props: {
       >
         <div className="h-full bg-[var(--success)] transition-all" style={{ width: seg(stats.done) }} />
         <div className="h-full bg-[var(--danger)] transition-all" style={{ width: seg(stats.failed) }} />
-        {cur && <div className="h-full animate-pulse bg-[var(--accent)]" style={{ width: seg(1) }} />}
+        {cur && <div className="h-full animate-pulse bg-[var(--accent)]" style={{ width: seg(stats.runningItems.length) }} />}
       </div>
 
       <dl className="mt-3 grid grid-cols-3 gap-2 text-center sm:grid-cols-6">
@@ -873,18 +1023,22 @@ function SummaryPanel(props: {
         <Stat label="Time left" value={stats.eta !== null ? `~${formatDuration(stats.eta)}` : "—"} />
       </dl>
 
-      {cur && (
-        <div className="mt-3 flex items-center gap-2 rounded-lg bg-black/40 px-3 py-2 text-sm">
-          <Loader2 size={14} className="shrink-0 animate-spin text-[var(--accent)]" />
-          <span className="min-w-0 truncate">
-            <span className="text-[var(--muted-foreground)]">Now: </span>
-            {cur.name}
-            <span className="text-[var(--muted-foreground)]">
-              {" "}
-              — {cur.retry ? "waiting to retry" : cur.step ? STEP_LABEL[cur.step].toLowerCase() : "starting"} ·{" "}
-              {cur.startedAt ? formatDuration(now - cur.startedAt) : ""}
-            </span>
-          </span>
+      {stats.runningItems.length > 0 && (
+        <div className="mt-3 space-y-1 rounded-lg bg-black/40 px-3 py-2 text-sm">
+          {stats.runningItems.map((it) => (
+            <div key={it.id} className="flex items-center gap-2">
+              <Loader2 size={14} className="shrink-0 animate-spin text-[var(--accent)]" />
+              <span className="min-w-0 truncate">
+                <span className="text-[var(--muted-foreground)]">Now: </span>
+                {it.name}
+                <span className="text-[var(--muted-foreground)]">
+                  {" "}
+                  — {it.retry ? "waiting to retry" : it.step ? STEP_LABEL[it.step].toLowerCase() : "starting"} ·{" "}
+                  {it.startedAt ? formatDuration(now - it.startedAt) : ""}
+                </span>
+              </span>
+            </div>
+          ))}
         </div>
       )}
 
@@ -972,7 +1126,7 @@ function ItemCard(props: {
 
   const copy = async () => {
     if (!item.prompt) return;
-    await navigator.clipboard.writeText(item.prompt);
+    await navigator.clipboard.writeText(promptWithOnScreen(item.prompt, item.onScreen));
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
   };
@@ -1040,7 +1194,23 @@ function ItemCard(props: {
 
           {showSteps && <StepTracker item={item} steps={steps} now={now} />}
 
+          {item.side && <SideTasks item={item} now={now} />}
+
+          {item.switchNote && item.status === "running" && (
+            <p className="mt-2 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs text-sky-200">
+              Switched: {item.switchNote}
+            </p>
+          )}
+
           {item.retry && <RetryNotice retry={item.retry} now={now} />}
+
+          {item.status === "done" && item.model && (
+            <p className="mt-2 text-[11px] text-[var(--muted-foreground)]">
+              Written by {item.model}
+              {item.videoOnly && " — picture only (this model can't hear audio, so no dialogue or music)"}
+              {item.switchNote && ` · auto-switched: ${item.switchNote}`}
+            </p>
+          )}
 
           {item.status === "failed" && item.error && (
             <p className="mt-2 rounded-lg border border-[var(--danger)]/40 bg-[var(--danger)]/10 px-3 py-2 text-xs text-red-200">
@@ -1063,7 +1233,9 @@ function ItemCard(props: {
                 </button>
                 <button
                   type="button"
-                  onClick={() => downloadText(`${itemBaseName(item)}.txt`, formatPromptFile(item.prompt ?? "", item.info))}
+                  onClick={() =>
+                    downloadText(`${itemBaseName(item)}.txt`, formatPromptFile(item.prompt ?? "", item.info, item.onScreen))
+                  }
                   className={`${btnGhost} px-2 py-1 text-xs`}
                 >
                   <Download size={12} /> .txt
@@ -1086,9 +1258,17 @@ function ItemCard(props: {
 
       {item.status === "done" && item.prompt && expanded && (
         <div className="mt-3 rounded-xl border border-[var(--border)] bg-black/30 p-4">
-          <p className="whitespace-pre-wrap text-sm leading-relaxed">{item.prompt}</p>
+          {item.onScreen && (
+            <div className="mb-3 border-b border-[var(--border)] pb-3">
+              <h4 className="mb-1 text-xs font-semibold uppercase tracking-wide text-[var(--muted-foreground)]">
+                On-screen text
+              </h4>
+              <p className="whitespace-pre-wrap font-mono text-xs leading-relaxed">{formatOnScreenText(item.onScreen)}</p>
+            </div>
+          )}
+          <p className="whitespace-pre-wrap text-sm leading-relaxed">{promptWithOnScreen(item.prompt, item.onScreen)}</p>
           <a
-            href={seegenLink(item.prompt)}
+            href={seegenLink(promptWithOnScreen(item.prompt, item.onScreen))}
             target="_blank"
             rel="noopener noreferrer"
             className="mt-4 inline-flex items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-[#6366f1] to-[#8b5cf6] px-3 py-2 text-xs font-semibold text-white transition hover:opacity-95"
@@ -1101,11 +1281,47 @@ function ItemCard(props: {
   );
 }
 
+const SIDE_LABEL: Record<SideTaskName, string> = { account: "Account stats", ocr: "On-screen text" };
+
+/** Account stats and on-screen text run alongside Gemini; each shows its own state and timer. */
+function SideTasks({ item, now }: { item: QueueItem; now: number }) {
+  const entries = (Object.entries(item.side ?? {}) as [SideTaskName, SideTask][]).filter(([, t]) => t);
+  if (!entries.length) return null;
+  return (
+    <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-xs">
+      {entries.map(([name, t]) => {
+        const secs = formatDuration((t.endedAt ?? now) - t.startedAt);
+        const extra = name === "ocr" && t.state === "done" && item.onScreen ? ` · ${item.onScreen.length} line${item.onScreen.length === 1 ? "" : "s"}` : "";
+        return (
+          <span key={name} className={`inline-flex items-center gap-1 ${t.state === "failed" ? "text-amber-200" : ""}`} title={t.note}>
+            {t.state === "running" ? (
+              <Loader2 size={12} className="animate-spin text-[var(--accent)]" />
+            ) : t.state === "done" ? (
+              <Check size={12} className="text-[var(--success)]" />
+            ) : (
+              <AlertTriangle size={12} />
+            )}
+            {SIDE_LABEL[name]}
+            <span className="tabular-nums text-[var(--muted-foreground)]">
+              {secs}
+              {extra}
+            </span>
+            {t.state === "failed" && t.note && <span className="text-[var(--muted-foreground)]">— {t.note.slice(0, 90)}</span>}
+          </span>
+        );
+      })}
+      <span className="text-[var(--muted-foreground)]/70">(run alongside Gemini)</span>
+    </div>
+  );
+}
+
 function ReelDetails({ info }: { info: ReelInfo }) {
   const [showCaption, setShowCaption] = useState(false);
   const fmt = (n?: number) => (typeof n === "number" ? n.toLocaleString("en-US") : null);
   const stats: [typeof Eye, string, string | null][] = [
     [Users, "followers", fmt(info.followers)],
+    [LayoutGrid, "total posts", fmt(info.postsCount)],
+    [CalendarClock, "latest post", info.latestPostDate ?? null],
     [Eye, "views", fmt(info.views)],
     [Heart, "likes", fmt(info.likes)],
     [MessageCircle, "comments", fmt(info.comments)],
@@ -1115,7 +1331,9 @@ function ReelDetails({ info }: { info: ReelInfo }) {
     [Clock, "duration", typeof info.duration === "number" ? `${Math.round(info.duration)}s` : null],
   ];
   const shown = stats.filter(([, , v]) => v !== null);
-  const missing = stats.filter(([, label, v]) => v === null && ["followers", "views", "shares"].includes(label)).map(([, l]) => l);
+  const missing = stats
+    .filter(([, label, v]) => v === null && ["followers", "total posts", "views", "shares"].includes(label))
+    .map(([, l]) => l);
   return (
     <div className="mt-2 rounded-lg bg-black/30 px-3 py-2 text-xs">
       <div className="flex flex-wrap gap-x-3 gap-y-1">
@@ -1139,6 +1357,9 @@ function ReelDetails({ info }: { info: ReelInfo }) {
         <p className="mt-1 text-[11px] text-[var(--muted-foreground)]/80">
           {missing.join(", ")} not public without login
         </p>
+      )}
+      {info.accountNote && (
+        <p className="mt-1 text-[11px] text-amber-200/90">Account stats: {info.accountNote}</p>
       )}
       {info.description && (
         <div className="mt-1.5">
@@ -1177,6 +1398,8 @@ function StepTracker({ item, steps, now }: { item: QueueItem; steps: UiStep[]; n
         return `Downloading the reel and its stats from ${
           item.link && detectPlatform(item.link) === "tiktok" ? "TikTok" : "Instagram"
         } (yt-dlp)… ${since}`;
+      case "profile":
+        return `Looking up the account's followers and latest post (instaloader)… ${since}`;
       case "reading":
         return `Reading the video from your disk… ${item.readPercent ?? 0}%`;
       case "uploading":
@@ -1263,8 +1486,9 @@ function RetryNotice({ retry, now }: { retry: RetryInfo; now: number }) {
   return (
     <p className="mt-2 flex items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-200">
       <AlertTriangle size={12} className="shrink-0" />
-      Gemini is busy ({retry.status} {RETRY_REASON[retry.status] ?? "error"}) — attempt {retry.attempt} of{" "}
-      {retry.maxAttempts} {left > 0 ? `in ${left}s` : "now…"}
+      {retry.model ?? "Gemini"} is busy ({retry.reason ?? `${retry.status} ${RETRY_REASON[retry.status] ?? "error"}`}) —
+      attempt {retry.attempt} of {retry.maxAttempts} {left > 0 ? `in ${left}s` : "now…"}
+      {retry.status !== 429 && retry.attempt === retry.maxAttempts && ", then the next model"}
     </p>
   );
 }

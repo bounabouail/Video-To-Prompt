@@ -1,0 +1,13 @@
+# Python tools used by the app's local features and the batch script.
+# Install everything with:  python -m pip install -U -r scripts/requirements.txt
+# Also needs ffmpeg on PATH (Windows: winget install Gyan.FFmpeg).
+
+# Download TikTok / Instagram reels + their stats (curl-cffi is required for TikTok)
+yt-dlp[default,curl-cffi]
+
+# Instagram account stats: followers, latest post date
+instaloader
+
+# On-screen text (captions, hooks, CTAs), offline OCR
+rapidocr
+onnxruntime

@@ -81,8 +81,25 @@ export async function findYtDlp(): Promise<string[]> {
   throw new Error("yt-dlp is not installed. Install it with:  python -m pip install -U yt-dlp");
 }
 
+/** Temporary network failures (seen in the logs: "curl: (28) Connection timed out"). Worth one retry. */
+function isNetworkError(stderr: string): boolean {
+  return /timed out|TransportError|Connection (reset|refused|aborted)|Temporary failure in name resolution|getaddrinfo|Remote end closed/i.test(stderr);
+}
+
+/** Runs yt-dlp, retrying once after a pause when the failure was a network hiccup. */
+async function runWithNetworkRetry(cmd: string[], args: string[], signal?: AbortSignal): Promise<RunResult> {
+  const first = await run(cmd[0], [...cmd.slice(1), ...args], TIMEOUT_MS, signal);
+  if (first.code === 0 || signal?.aborted || !isNetworkError(first.stderr)) return first;
+  await new Promise((r) => setTimeout(r, 5000));
+  return run(cmd[0], [...cmd.slice(1), ...args], TIMEOUT_MS, signal);
+}
+
 function friendlyYtDlpError(stderr: string, url: string): string {
   const err = stderr.split(/\r?\n/).filter((l) => l.startsWith("ERROR")).pop() ?? stderr.trim().split(/\r?\n/).pop() ?? "";
+  if (isNetworkError(stderr)) {
+    const site = /tiktok/i.test(url) ? "TikTok" : "Instagram";
+    return `Couldn't reach ${site} (connection timed out, tried twice). Check your internet connection and retry.`;
+  }
   if (/empty media response|login required|rate-limit reached|requested content is not available|cookies/i.test(err)) {
     return (
       "Instagram didn't show this reel to a logged-out visitor (it may be age-restricted or limited, or Instagram is " +
@@ -144,7 +161,7 @@ export function toReelInfo(d: Record<string, unknown>, inputUrl: string): ReelIn
 export async function fetchReelInfo(url: string, signal?: AbortSignal): Promise<ReelInfo> {
   if (!isAllowedReelUrl(url)) throw new Error(`Not a TikTok or Instagram link: ${url}`);
   const cmd = await findYtDlp();
-  const r = await run(cmd[0], [...cmd.slice(1), ...cookieArgs(), "-J", "--skip-download", "--no-playlist", "--no-progress", "--", url], TIMEOUT_MS, signal);
+  const r = await runWithNetworkRetry(cmd, [...cookieArgs(), "-J", "--skip-download", "--no-playlist", "--no-progress", "--", url], signal);
   if (r.code !== 0) throw new Error(friendlyYtDlpError(r.stderr, url));
   return toReelInfo(JSON.parse(r.stdout), url);
 }
@@ -159,7 +176,6 @@ export async function downloadReel(
   const cmd = await findYtDlp();
   fs.mkdirSync(outDir, { recursive: true });
   const args = [
-    ...cmd.slice(1),
     ...cookieArgs(),
     "--no-playlist",
     "--no-progress",
@@ -172,7 +188,7 @@ export async function downloadReel(
     "--print", "after_move:filepath",
     "--", url,
   ];
-  const r = await run(cmd[0], args, TIMEOUT_MS, signal);
+  const r = await runWithNetworkRetry(cmd, args, signal);
   if (signal?.aborted) throw new DOMException("Stopped", "AbortError");
   if (r.code !== 0) throw new Error(friendlyYtDlpError(r.stderr, url));
   const filePath = r.stdout.trim().split(/\r?\n/).filter(Boolean).pop();

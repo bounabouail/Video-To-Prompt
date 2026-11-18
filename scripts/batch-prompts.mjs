@@ -15,22 +15,38 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { GoogleGenAI, MediaResolution } from "@google/genai";
 import { VIDEO_TO_PROMPT_INSTRUCTION } from "../app/lib/prompt-template.ts";
-import { dailyQuotaInfo, dailyQuotaMessage } from "../app/lib/quota.ts";
-import { extractLinks, formatPromptFile, formatReelsCsv, promptFromFile } from "../app/lib/reel-format.ts";
+import { ModelKeyPool, isAllLimitsError, modelChain, needsVideoOnly, runWithFallback } from "../app/lib/quota.ts";
+import os from "node:os";
+import { spawnSync } from "node:child_process";
+import { extractLinks, formatPromptFile, formatReelsCsv, promptFromFile, withAccountStats } from "../app/lib/reel-format.ts";
 import { downloadReel, fetchReelInfo, probeDuration } from "../app/lib/server/ytdlp.ts";
+import { fetchInstagramProfile } from "../app/lib/server/instagram-profile.ts";
+import { readOnScreenText } from "../app/lib/server/ocr.ts";
 
-class DailyQuotaError extends Error {}
+const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+/** Adds followers / latest post (instaloader) to an Instagram reel's details. Never throws. */
+async function addAccountStats(info) {
+  if (info.platform !== "instagram" || !info.account) return { info, ok: true };
+  try {
+    const p = await fetchInstagramProfile(info.account, PROJECT_ROOT);
+    return { info: withAccountStats(info, p), ok: true };
+  } catch (e) {
+    const definitive = /not found/i.test(e.message);
+    return { info: withAccountStats(info, null, e.message), ok: definitive };
+  }
+}
 
 const VIDEO_EXT = new Set([".mp4", ".mov", ".webm", ".avi", ".wmv", ".3gp", ".mkv"]);
 const MIME = { ".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm", ".avi": "video/x-msvideo", ".wmv": "video/x-ms-wmv", ".3gp": "video/3gpp", ".mkv": "video/x-matroska" };
 const INLINE_MAX_BYTES = 18 * 1024 * 1024;
 const SAMPLING_FPS = 2;
-const RETRYABLE = new Set([429, 500, 503, 504]);
-const MAX_ATTEMPTS = 6;
-const BASE_DELAY_MS = 5000; // 5, 10, 20, 40, 80s
-const PAUSE_BETWEEN_MS = 4000; // stay under free-tier per-minute limits
+// Short pause between videos per worker: per-minute limits are now handled by waiting exactly as long as
+// Gemini asks (see app/lib/quota.ts), so a long fixed pause only wasted time.
+const PAUSE_BETWEEN_MS = 1000;
 const ALL_FILE = "ALL_PROMPTS.txt";
 const CSV_FILE = "reels.csv";
 const META_FILE = ".reels.json"; // link -> txt file, txt file -> reel details
@@ -42,9 +58,16 @@ const take = (flag) => {
   const i = args.indexOf(flag);
   return i >= 0 ? args.splice(i, 2)[1] : undefined;
 };
-const model = take("--model") ?? "gemini-3.8-flash";
-const enrich = args.includes("--enrich");
-if (enrich) args.splice(args.indexOf("--enrich"), 1);
+const model = take("--model") ?? "gemini-4-hydrogen";
+const flag = (name) => {
+  const i = args.indexOf(name);
+  if (i >= 0) args.splice(i, 1);
+  return i >= 0;
+};
+const enrich = flag("--enrich");
+const autoSwitch = !flag("--no-switch"); // on by default: continue with the next free model when one runs out
+const ocrOn = !flag("--no-ocr"); // on by default: read on-screen text locally (RapidOCR), alongside Gemini
+const PARALLEL = Math.max(1, Math.min(4, Number(take("--parallel") ?? 2) || 2)); // videos processed at once
 const [input, outArg] = args;
 if (!input) {
   console.error(
@@ -57,81 +80,93 @@ const linksMode = !enrich && fs.statSync(input).isFile();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const safeName = (s) => s.replace(/[<>:"/\\|?*\x00-\x1f]+/g, "_").replace(/\s+/g, "_").slice(0, 120);
 
-// ---------- Gemini ----------
+// ---------- Gemini (with key + model fallback) ----------
 
-function errMessage(err) {
-  const raw = err?.message ?? String(err);
-  const i = raw.indexOf("{");
-  if (i >= 0) {
-    try {
-      return JSON.parse(raw.slice(i))?.error?.message ?? raw;
-    } catch {}
-  }
-  return raw;
-}
-
-async function withRetry(fn, label) {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      return await fn();
-    } catch (err) {
-      const status = typeof err?.status === "number" ? err.status : undefined;
-      const quota = dailyQuotaInfo(status, err?.message ?? String(err));
-      if (quota) throw new DailyQuotaError(dailyQuotaMessage(model, quota));
-      if (!RETRYABLE.has(status) || attempt >= MAX_ATTEMPTS) {
-        throw new Error(`${status ?? "error"}: ${errMessage(err)}`);
-      }
-      const delay = BASE_DELAY_MS * 2 ** (attempt - 1) + Math.random() * 1000;
-      console.log(`   ${label}: Gemini ${status}, retry ${attempt + 1}/${MAX_ATTEMPTS} in ${Math.round(delay / 1000)}s`);
-      await sleep(delay);
-    }
-  }
-}
-
-let ai = null;
-function gemini() {
-  if (ai) return ai;
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    console.error("Missing GEMINI_API_KEY. Add it to .env.local:  GEMINI_API_KEY=your-key");
+let pool = null;
+function getPool() {
+  if (pool) return pool;
+  // GEMINI_API_KEYS=key1,key2 (comma / space / newline separated) and/or GEMINI_API_KEY=key
+  const keys = [process.env.GEMINI_API_KEYS, process.env.GEMINI_API_KEY]
+    .filter(Boolean)
+    .flatMap((v) => v.split(/[\s,;]+/))
+    .filter(Boolean);
+  if (!keys.length) {
+    console.error("Missing Gemini API key. Add it to .env.local:  GEMINI_API_KEY=your-key  (or GEMINI_API_KEYS=key1,key2)");
     process.exit(1);
   }
-  ai = new GoogleGenAI({ apiKey });
-  return ai;
+  pool = new ModelKeyPool(modelChain(model, autoSwitch), keys);
+  console.log(
+    `Models: ${pool.models.join(" → ")}${autoSwitch ? "" : " (auto-switch off)"}  ·  ${pool.keys.length} API key${pool.keys.length === 1 ? "" : "s"}`,
+  );
+  return pool;
 }
 
-async function promptFor(filePath) {
-  const client = gemini();
+/** A copy without the audio track, for models that refuse audio (Gemma). Cached next to the system temp dir. */
+const mutedCache = new Map();
+function videoOnlyCopy(filePath) {
+  if (mutedCache.has(filePath)) return mutedCache.get(filePath);
+  const out = path.join(os.tmpdir(), `v2p-noaudio-${process.pid}-${mutedCache.size}.mp4`);
+  const r = spawnSync("ffmpeg", ["-v", "error", "-y", "-i", filePath, "-an", "-c:v", "copy", out], { windowsHide: true, encoding: "utf8" });
+  if (r.error || r.status !== 0) {
+    // status 404 → "model not available here", so the fallback skips this model.
+    throw Object.assign(new Error(`picture-only copy failed (${r.error?.message ?? r.stderr?.trim().slice(-120)}); model is not supported here`), { status: 404 });
+  }
+  mutedCache.set(filePath, out);
+  process.once("exit", () => fs.rmSync(out, { force: true }));
+  return out;
+}
+
+async function videoPartFor(client, filePath, keyIndex, uploads) {
   const ext = path.extname(filePath).toLowerCase();
   const mimeType = MIME[ext] ?? "video/mp4";
-  const size = fs.statSync(filePath).size;
-  let videoPart;
-  if (size <= INLINE_MAX_BYTES) {
-    videoPart = { inlineData: { mimeType, data: fs.readFileSync(filePath).toString("base64") } };
-  } else {
-    const up = await withRetry(() => client.files.upload({ file: filePath, config: { mimeType } }), "upload");
-    let f = up;
-    while (f.state !== "ACTIVE") {
-      if (f.state === "FAILED") throw new Error("Gemini failed to process the uploaded video.");
-      await sleep(2500);
-      f = await client.files.get({ name: up.name });
-    }
-    videoPart = { fileData: { fileUri: f.uri, mimeType: f.mimeType } };
+  if (fs.statSync(filePath).size <= INLINE_MAX_BYTES) {
+    return { inlineData: { mimeType, data: fs.readFileSync(filePath).toString("base64") }, videoMetadata: { fps: SAMPLING_FPS } };
   }
-  videoPart.videoMetadata = { fps: SAMPLING_FPS };
+  // Uploaded files belong to one key's project, so upload once per key.
+  const cacheKey = `${filePath}|${keyIndex}`;
+  if (uploads.has(cacheKey)) return uploads.get(cacheKey);
+  const up = await client.files.upload({ file: filePath, config: { mimeType } });
+  let f = up;
+  while (f.state !== "ACTIVE") {
+    if (f.state === "FAILED") throw new Error("Gemini failed to process the uploaded video.");
+    await sleep(2500);
+    f = await client.files.get({ name: up.name });
+  }
+  const part = { fileData: { fileUri: f.uri, mimeType: f.mimeType }, videoMetadata: { fps: SAMPLING_FPS } };
+  uploads.set(cacheKey, part);
+  return part;
+}
 
-  const res = await withRetry(
-    () =>
-      client.models.generateContent({
-        model,
+/** Writes the prompt for one video; moves to the next key / free model when one hits a limit. */
+async function promptFor(filePath) {
+  const p = getPool();
+  const uploads = new Map();
+  const { value: text, attempt } = await runWithFallback({
+    pool: p,
+    getStatus: (e) => (typeof e?.status === "number" ? e.status : undefined),
+    isAbort: () => false,
+    sleep,
+    onEvent: (e) =>
+      console.log(
+        e.type === "retry"
+          ? `   ${e.model}: ${e.reason}, retry ${e.attempt}/${e.maxAttempts} in ${Math.round((e.retryAt - Date.now()) / 1000)}s`
+          : `   switching ${e.from} → ${e.to} (${e.reason})`,
+      ),
+    run: async (a) => {
+      const client = new GoogleGenAI({ apiKey: a.key });
+      const src = needsVideoOnly(a.model) ? videoOnlyCopy(filePath) : filePath;
+      const videoPart = await videoPartFor(client, src, a.keyIndex, uploads);
+      const res = await client.models.generateContent({
+        model: a.model,
         config: { mediaResolution: MediaResolution.MEDIA_RESOLUTION_HIGH },
         contents: [{ role: "user", parts: [videoPart, { text: VIDEO_TO_PROMPT_INSTRUCTION }] }],
-      }),
-    "generate",
-  );
-  const text = res.text?.trim();
-  if (!text) throw new Error("Gemini returned an empty response.");
-  return text;
+      });
+      const out = res.text?.trim();
+      if (!out) throw new Error("Gemini returned an empty response.");
+      return out;
+    },
+  });
+  return { text, model: attempt.model, videoOnly: needsVideoOnly(attempt.model), label: p.label(attempt) };
 }
 
 // ---------- outputs ----------
@@ -155,15 +190,49 @@ function writeCombined(outDir, meta, order) {
     .map((f) => `==================== ${f.replace(/\.txt$/, "")} ====================\n\n${fs.readFileSync(path.join(outDir, f), "utf8").trim()}\n`)
     .join("\n\n");
   fs.writeFileSync(path.join(outDir, ALL_FILE), all, "utf8");
-  const rows = txts.filter((f) => meta.info[f]).map((f) => ({ info: meta.info[f], promptFile: f }));
+  const rows = txts.filter((f) => meta.info[f]).map((f) => ({ info: meta.info[f], promptFile: f, onScreen: meta.ocr?.[f] }));
   if (rows.length) fs.writeFileSync(path.join(outDir, CSV_FILE), formatReelsCsv(rows), "utf8");
   return { prompts: txts.length, rows: rows.length };
 }
 
 function printDailyStop(err, tag, left, resumeTarget) {
-  console.log(`${tag}  ✗ daily limit reached\n\n${err.message}`);
-  console.log(`Stopped with ${left} left. Finish them with another model, e.g.:`);
-  console.log(`  corepack pnpm batch "${resumeTarget}"${outArg ? ` "${outArg}"` : ""} --model gemini-3.5-flash-lite`);
+  console.log(`${tag}  ✗ out of quota\n\n${err.message}`);
+  console.log(`Stopped with ${left} left. Add another key to GEMINI_API_KEYS in .env.local, or run the same command again later:`);
+  console.log(`  corepack pnpm batch "${resumeTarget}"${outArg ? ` "${outArg}"` : ""}`);
+}
+
+// ---------- speed: several videos at once, OCR alongside Gemini ----------
+
+/**
+ * Runs `work(item, i)` on up to PARALLEL items at a time. Setting `ctl.stop` (e.g. every model is out of
+ * quota) stops new items from starting; items never started are returned so they can be reported.
+ */
+async function forEachParallel(items, work) {
+  const ctl = { stop: false };
+  const started = new Set();
+  let next = 0;
+  const worker = async (w) => {
+    if (w > 0) await sleep(w * 1500); // stagger the first requests a little
+    while (!ctl.stop && next < items.length) {
+      const i = next++;
+      started.add(i);
+      await work(items[i], i, ctl);
+      if (!ctl.stop && next < items.length) await sleep(PAUSE_BETWEEN_MS);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(PARALLEL, items.length)) }, (_, w) => worker(w)));
+  return items.filter((_, i) => !started.has(i));
+}
+
+/** On-screen text with local OCR; never throws (a failure just leaves it out). */
+async function ocrFor(filePath, tag) {
+  if (!ocrOn) return undefined;
+  try {
+    return await readOnScreenText(filePath, PROJECT_ROOT);
+  } catch (e) {
+    console.log(`   ${tag}: on-screen text skipped — ${e.message}`);
+    return undefined;
+  }
 }
 
 // ---------- mode 1: folder of videos ----------
@@ -173,34 +242,43 @@ async function runFolder() {
   fs.mkdirSync(outDir, { recursive: true });
   const videos = fs.readdirSync(input).filter((f) => VIDEO_EXT.has(path.extname(f).toLowerCase())).sort();
   const meta = loadMeta(outDir);
-  console.log(`${videos.length} videos  ·  model ${model}  ·  output ${outDir}\n`);
+  meta.ocr ??= {};
+  console.log(`${videos.length} videos  ·  model ${model}  ·  ${PARALLEL} at a time${ocrOn ? " + on-screen text" : ""}  ·  output ${outDir}\n`);
   const failed = [];
   let done = 0;
-  for (const [i, name] of videos.entries()) {
+  let stopNote = null;
+  const notStarted = await forEachParallel(videos, async (name, i, ctl) => {
     const txt = `${path.parse(name).name}.txt`;
     const tag = `[${i + 1}/${videos.length}] ${name}`;
     if (fs.existsSync(path.join(outDir, txt))) {
       console.log(`${tag}  — already done, skipping`);
       done++;
-      continue;
+      return;
     }
     try {
       const t0 = Date.now();
-      const prompt = await promptFor(path.join(input, name));
-      fs.writeFileSync(path.join(outDir, txt), formatPromptFile(prompt, meta.info[txt]), "utf8");
+      const file = path.join(input, name);
+      const [r, onScreen] = await Promise.all([promptFor(file), ocrFor(file, tag)]);
+      if (onScreen) meta.ocr[txt] = onScreen;
+      fs.writeFileSync(path.join(outDir, txt), formatPromptFile(r.text, meta.info[txt], onScreen), "utf8");
+      (meta.models ??= {})[txt] = r.model;
+      saveMeta(outDir, meta);
       done++;
-      console.log(`${tag}  ✓ ${((Date.now() - t0) / 1000).toFixed(0)}s`);
+      const ocrNote = onScreen ? ` · ${onScreen.length} on-screen text line${onScreen.length === 1 ? "" : "s"}` : "";
+      console.log(`${tag}  ✓ ${((Date.now() - t0) / 1000).toFixed(0)}s · ${r.label}${r.videoOnly ? " (picture only, no audio)" : ""}${ocrNote}`);
     } catch (err) {
-      if (err instanceof DailyQuotaError) {
-        printDailyStop(err, tag, videos.length - i, input);
-        for (const rest of videos.slice(i)) failed.push({ name: rest, error: "not processed (daily limit)" });
-        break;
+      if (isAllLimitsError(err)) {
+        ctl.stop = true;
+        stopNote ??= { err, tag };
+        failed.push({ name, error: "not processed (out of quota)" });
+        return;
       }
       failed.push({ name, error: err.message });
       console.log(`${tag}  ✗ ${err.message}`);
     }
-    if (i < videos.length - 1) await sleep(PAUSE_BETWEEN_MS);
-  }
+  });
+  for (const rest of notStarted) failed.push({ name: rest, error: "not processed (out of quota)" });
+  if (stopNote) printDailyStop(stopNote.err, stopNote.tag, notStarted.length + 1, input);
   writeCombined(outDir, meta, videos.map((v) => `${path.parse(v).name}.txt`));
   return { done, total: videos.length, failed, outDir };
 }
@@ -214,18 +292,20 @@ async function runLinks() {
   const { links, skipped } = extractLinks(fs.readFileSync(input, "utf8"));
   if (skipped.length) console.log(`Skipping ${skipped.length} non-TikTok/Instagram link(s): ${skipped.join(", ")}`);
   const meta = loadMeta(outDir);
-  console.log(`${links.length} links  ·  model ${model}  ·  output ${outDir}\n`);
+  meta.ocr ??= {};
+  console.log(`${links.length} links  ·  model ${model}  ·  ${PARALLEL} at a time${ocrOn ? " + on-screen text" : ""}  ·  output ${outDir}\n`);
   const failed = [];
-  const order = [];
+  const order = new Array(links.length);
   let done = 0;
-  for (const [i, url] of links.entries()) {
+  let stopNote = null;
+  const notStarted = await forEachParallel(links, async (url, i, ctl) => {
     const tag = `[${i + 1}/${links.length}] ${url}`;
     const existing = meta.byUrl[url];
     if (existing && fs.existsSync(path.join(outDir, existing))) {
       console.log(`${tag}  — already done, skipping`);
-      order.push(existing);
+      order[i] = existing;
       done++;
-      continue;
+      return;
     }
     try {
       const t0 = Date.now();
@@ -234,34 +314,42 @@ async function runLinks() {
         dl = await downloadReel(url, videosDir);
       } catch (e) {
         // Instagram/TikTok sometimes refuse one request; one slower retry usually works.
-        console.log(`   download failed (${e.message}), retrying in 10s`);
+        console.log(`   ${tag}: download failed (${e.message}), retrying in 10s`);
         await sleep(10_000);
         dl = await downloadReel(url, videosDir);
       }
-      const { info, filePath } = dl;
+      const { filePath } = dl;
       const tDl = ((Date.now() - t0) / 1000).toFixed(0);
-      const prompt = await promptFor(filePath);
+      // Account lookup, Gemini and OCR don't depend on each other: run them together.
+      const [{ info }, r, onScreen] = await Promise.all([addAccountStats(dl.info), promptFor(filePath), ocrFor(filePath, tag)]);
       const txt = `${safeName(`${info.account ?? info.platform}_${info.id ?? i + 1}`)}.txt`;
-      fs.writeFileSync(path.join(outDir, txt), formatPromptFile(prompt, info), "utf8");
+      fs.writeFileSync(path.join(outDir, txt), formatPromptFile(r.text, info, onScreen), "utf8");
       meta.byUrl[url] = txt;
       meta.info[txt] = info;
+      if (onScreen) meta.ocr[txt] = onScreen;
+      (meta.models ??= {})[txt] = r.model;
       saveMeta(outDir, meta);
-      order.push(txt);
+      order[i] = txt;
       done++;
-      const stats = [info.views !== undefined && `${info.views.toLocaleString("en-US")} views`, info.likes !== undefined && `${info.likes.toLocaleString("en-US")} likes`].filter(Boolean).join(", ");
-      console.log(`${tag}  ✓ @${info.account ?? "?"}${stats ? ` (${stats})` : ""} · download ${tDl}s · total ${((Date.now() - t0) / 1000).toFixed(0)}s`);
+      const fmt = (n, label) => n !== undefined && `${n.toLocaleString("en-US")} ${label}`;
+      const stats = [fmt(info.followers, "followers"), fmt(info.views, "views"), fmt(info.likes, "likes")].filter(Boolean).join(", ");
+      const ocrNote = onScreen ? ` · ${onScreen.length} on-screen text line${onScreen.length === 1 ? "" : "s"}` : "";
+      console.log(`${tag}  ✓ @${info.account ?? "?"}${stats ? ` (${stats})` : ""} · download ${tDl}s · total ${((Date.now() - t0) / 1000).toFixed(0)}s · ${r.label}${r.videoOnly ? " (picture only)" : ""}${ocrNote}`);
+      if (info.accountNote) console.log(`   account stats: ${info.accountNote}`);
     } catch (err) {
-      if (err instanceof DailyQuotaError) {
-        printDailyStop(err, tag, links.length - i, input);
-        for (const rest of links.slice(i)) failed.push({ name: rest, error: "not processed (daily limit)" });
-        break;
+      if (isAllLimitsError(err)) {
+        ctl.stop = true;
+        stopNote ??= { err, tag };
+        failed.push({ name: url, error: "not processed (out of quota)" });
+        return;
       }
       failed.push({ name: url, error: err.message });
       console.log(`${tag}  ✗ ${err.message}`);
     }
-    if (i < links.length - 1) await sleep(PAUSE_BETWEEN_MS);
-  }
-  writeCombined(outDir, meta, order);
+  });
+  for (const rest of notStarted) failed.push({ name: rest, error: "not processed (out of quota)" });
+  if (stopNote) printDailyStop(stopNote.err, stopNote.tag, notStarted.length + 1, input);
+  writeCombined(outDir, meta, order.filter(Boolean));
   return { done, total: links.length, failed, outDir };
 }
 
@@ -272,18 +360,16 @@ async function runEnrich() {
   const videoDir = path.dirname(path.resolve(outDir)); // where the original videos usually are
   const meta = loadMeta(outDir);
   const txts = fs.readdirSync(outDir).filter((f) => f.endsWith(".txt") && f !== ALL_FILE).sort();
-  console.log(`${txts.length} prompt files  ·  reading reel details with yt-dlp (no Gemini calls)\n`);
+  console.log(
+    `${txts.length} prompt files  ·  reel details (yt-dlp) + account stats (instaloader)${ocrOn ? " + on-screen text (RapidOCR)" : ""}, no Gemini calls\n`,
+  );
+  meta.flags ??= {};
   const failed = [];
   let done = 0;
   for (const [i, f] of txts.entries()) {
     const tag = `[${i + 1}/${txts.length}] ${f}`;
     const base = f.replace(/\.txt$/, "");
     const text = fs.readFileSync(path.join(outDir, f), "utf8");
-    if (meta.info[f] && text.includes("\nPROMPT:\n")) {
-      console.log(`${tag}  — already has details, skipping`);
-      done++;
-      continue;
-    }
     // Instagram downloads are usually named <account>_<11-char shortcode>.
     const m = base.match(/^(.+)_([A-Za-z0-9_-]{11})$/);
     if (!m) {
@@ -292,28 +378,87 @@ async function runEnrich() {
       continue;
     }
     const url = `https://www.instagram.com/reel/${m[2]}/`;
-    try {
-      let info;
+    const prev = meta.info[f];
+    const flags = (meta.flags[f] ??= {
+      reel: prev?.likes !== undefined || prev?.comments !== undefined, // filled by an earlier --enrich
+      account: false,
+    });
+    if (flags.reel && flags.account && (flags.ocr || !ocrOn)) {
+      // Nothing new to fetch, but re-export so the file follows the current format.
+      fs.writeFileSync(path.join(outDir, f), formatPromptFile(promptFromFile(text), meta.info[f], meta.ocr?.[f]), "utf8");
+      console.log(`${tag}  — already has details (re-exported)`);
+      done++;
+      continue;
+    }
+    let info = prev ?? { url, platform: "instagram", account: m[1] };
+    const problems = [];
+
+    // 1) Reel details (likes, comments, caption...) with yt-dlp.
+    if (!flags.reel) {
       try {
-        info = await fetchReelInfo(url);
+        let fetched;
+        try {
+          fetched = await fetchReelInfo(url);
+        } catch (e) {
+          console.log(`   reel lookup failed (${e.message.slice(0, 80)}…), retrying in 10s`);
+          await sleep(10_000);
+          fetched = await fetchReelInfo(url);
+        }
+        info = { ...info, ...fetched };
+        flags.reel = true;
       } catch (e) {
-        console.log(`   lookup failed (${e.message}), retrying in 10s`);
-        await sleep(10_000);
-        info = await fetchReelInfo(url);
+        problems.push(`reel: ${e.message}`);
       }
       if (info.duration === undefined) {
         const local = path.join(videoDir, `${base}.mp4`);
         if (fs.existsSync(local)) info.duration = await probeDuration(local);
       }
-      fs.writeFileSync(path.join(outDir, f), formatPromptFile(promptFromFile(text), info), "utf8");
-      meta.info[f] = info;
-      meta.byUrl[url] = f;
-      saveMeta(outDir, meta);
+    }
+
+    // 2) Account stats (followers, latest post) with instaloader — cached per account.
+    if (!flags.account) {
+      const r = await addAccountStats(info);
+      info = r.info;
+      flags.account = r.ok;
+      if (!r.ok) problems.push(`account: ${info.accountNote}`);
+    }
+    // A deleted / renamed account explains the missing reel; no point retrying it next run.
+    if (!flags.reel && /not found/i.test(info.accountNote ?? "")) {
+      problems.splice(0, problems.length, `@${info.account} no longer exists on Instagram (deleted or renamed), so its reel can't be read.`);
+      flags.reel = true;
+    }
+
+    // 3) On-screen text from the local copy of the video (RapidOCR, offline).
+    if (ocrOn && !flags.ocr) {
+      const local = path.join(videoDir, `${base}.mp4`);
+      if (fs.existsSync(local)) {
+        const segs = await ocrFor(local, f);
+        if (segs) {
+          (meta.ocr ??= {})[f] = segs;
+          flags.ocr = true;
+        }
+      } else {
+        flags.ocr = true; // no local video to read
+      }
+    }
+
+    fs.writeFileSync(path.join(outDir, f), formatPromptFile(promptFromFile(text), info, meta.ocr?.[f]), "utf8");
+    meta.info[f] = info;
+    meta.byUrl[url] = f;
+    saveMeta(outDir, meta);
+    const fmt = (n, label) => (n !== undefined ? `${n.toLocaleString("en-US")} ${label}` : null);
+    const summary = [
+      fmt(info.followers, "followers"),
+      info.latestPostDate && `latest post ${info.latestPostDate}`,
+      fmt(info.likes, "likes"),
+      meta.ocr?.[f] && `${meta.ocr[f].length} on-screen text lines`,
+    ].filter(Boolean).join(" · ");
+    if (problems.length) {
+      failed.push({ name: f, error: problems.join(" | ") });
+      console.log(`${tag}  ⚠ @${info.account}${summary ? ` · ${summary}` : ""}\n   ${problems.join("\n   ")}`);
+    } else {
       done++;
-      console.log(`${tag}  ✓ @${info.account} · ${info.likes?.toLocaleString("en-US") ?? "?"} likes · ${info.comments?.toLocaleString("en-US") ?? "?"} comments`);
-    } catch (err) {
-      failed.push({ name: f, error: err.message });
-      console.log(`${tag}  ✗ ${err.message}`);
+      console.log(`${tag}  ✓ @${info.account} · ${summary}`);
     }
     if (i < txts.length - 1) await sleep(2000); // be gentle with Instagram
   }
