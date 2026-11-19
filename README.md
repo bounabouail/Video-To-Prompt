@@ -109,6 +109,21 @@ Writes one `.txt` per video, `ALL_PROMPTS.txt` and `reels.csv`; re-running skips
 `--no-switch` stays on it, `--parallel N` sets how many videos run at once, `--no-ocr` skips on-screen text.
 `--enrich` also adds on-screen text when the original video sits next to the prompts folder.
 
+## Always on (Windows, no window)
+
+`scripts/server.ps1` runs the production server hidden in the background, bound to this computer only
+(`127.0.0.1:3000`), and rebuilds automatically when the code changed. Logs go to `logs/`.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\server.ps1 open      # start if needed + open the browser
+powershell -ExecutionPolicy Bypass -File scripts\server.ps1 stop      # also: start, restart, status
+```
+
+Shortcuts (they call `scripts/launch-hidden.vbs`, which starts PowerShell with no window): *Video to Prompt* and
+*Stop Video to Prompt* on the desktop, and *Video to Prompt (background)* in the Startup folder
+(`shell:startup`) so it starts when you sign in. Delete that Startup shortcut to stop it starting automatically.
+For development, use `pnpm dev` on another port, or stop the background server first.
+
 ## Run locally
 
 ```bash
