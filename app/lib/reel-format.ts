@@ -84,6 +84,20 @@ export function withAccountStats(
   };
 }
 
+/** Hashtags in a description, in order, without duplicates: ["#travel", "#travelhacks"]. */
+export function hashtags(text?: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const m of (text ?? "").matchAll(/#[\p{L}\p{N}_]+/gu)) {
+    const key = m[0].toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(m[0]);
+    }
+  }
+  return out;
+}
+
 /** The details block that goes above the prompt in each .txt file. */
 export function formatReelHeader(info: ReelInfo): string {
   const handle = info.account ? `@${info.account}` : "n/a";
@@ -109,6 +123,8 @@ export function formatReelHeader(info: ReelInfo): string {
     lines.push(`NOTE: ${missing.join(", ")} not available — ${PLATFORM_NAME[info.platform]} doesn't show them${info.platform === "instagram" && info.views === undefined ? " to logged-out visitors (add instagram-cookies.txt for views)" : " for free"}.`);
   }
   if (info.accountNote) lines.push(`ACCOUNT LOOKUP: ${info.accountNote}`);
+  const tags = hashtags(info.description);
+  lines.push(`HASHTAGS: ${tags.length ? `${tags.join(" ")} (${tags.length})` : "(none)"}`);
   lines.push("DESCRIPTION:", info.description?.trim() || "(none)");
   return lines.join("\n");
 }
@@ -528,7 +544,7 @@ export function promptFromFile(text: string): string {
 
 const CSV_COLUMNS = [
   "link", "platform", "account", "account_name", "followers", "account_total_posts", "account_latest_post", "posted", "duration_s",
-  "views", "likes", "comments", "shares", "saves", "comments_per_1k_likes", "description", "on_screen_text",
+  "views", "likes", "comments", "shares", "saves", "comments_per_1k_likes", "description", "hashtags", "hashtag_count", "on_screen_text",
   "comment_cta", "comment_cta_word", "text_blocks", "text_position", "text_size_px", "text_font", "text_look",
   "shots", "shot_min_s", "shot_max_s", "shot_avg_s",
   "music", "music_bpm", "music_style", "voice_language", "voice_transcript", "sound_effects", "prompt_file",
@@ -556,6 +572,8 @@ export function formatReelsCsv(
         info.views, info.likes, info.comments, info.shares, info.saves,
         info.comments !== undefined && info.likes ? Math.round((1000 * info.comments) / info.likes) : undefined,
         info.description,
+        hashtags(info.description).join(" "),
+        info.description !== undefined ? hashtags(info.description).length : undefined,
         onScreen?.map((s) => s.text).join(" | "),
         cta ? cta.where : onScreen ? "none" : undefined, cta?.word ?? undefined,
         onScreen ? blocks.length : undefined,
