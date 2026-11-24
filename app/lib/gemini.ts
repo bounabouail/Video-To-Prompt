@@ -10,6 +10,8 @@ import {
 } from "@google/genai";
 import { VIDEO_TO_PROMPT_INSTRUCTION } from "./prompt-template";
 import { ModelKeyPool, needsVideoOnly, runWithFallback, type Attempt } from "./quota";
+import type { TextStyle } from "./reel-format";
+import { TEXT_STYLE_INSTRUCTION, TEXT_STYLE_MODELS, parseTextStyles } from "./text-style";
 
 export { ModelKeyPool, isAllLimitsError, modelChain } from "./quota";
 
@@ -203,4 +205,31 @@ export async function generatePromptFromVideo(opts: {
   });
   onProgress?.({ type: "done" });
   return { text, model: attempt.model, videoOnly: needsVideoOnly(attempt.model) };
+}
+
+/**
+ * Font, weight, color and outline of the captions, read by a vision model from the numbered crop sheet that
+ * /api/ocr returns. Its own small model chain (Flash-Lite first), so it doesn't use up the prompt model's quota.
+ */
+export async function describeTextStyles(sheetBase64: string, keys: string[], signal?: AbortSignal): Promise<Map<number, TextStyle>> {
+  const pool = new ModelKeyPool(TEXT_STYLE_MODELS, keys);
+  const { value } = await runWithFallback({
+    pool,
+    getStatus: errorStatus,
+    isAbort: (e) => !!signal?.aborted || isAbortError(e),
+    sleep: (ms) => sleep(ms, signal),
+    onEvent: () => {},
+    run: async (a) => {
+      const ai = new GoogleGenAI({ apiKey: a.key });
+      const result = await ai.models.generateContent({
+        model: a.model,
+        config: { abortSignal: signal },
+        contents: [{ role: "user", parts: [{ inlineData: { mimeType: "image/jpeg", data: sheetBase64 } }, { text: TEXT_STYLE_INSTRUCTION }] }],
+      });
+      const styles = parseTextStyles(result.text ?? "");
+      if (!styles.size) throw new Error("No font description in the reply.");
+      return styles;
+    },
+  });
+  return value;
 }

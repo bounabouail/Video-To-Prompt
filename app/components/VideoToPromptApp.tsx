@@ -12,6 +12,7 @@ import {
   ClipboardPaste,
   HardDriveDownload,
   MousePointerClick,
+  Music,
   Search,
   Clock,
   Copy,
@@ -50,6 +51,7 @@ function GithubIcon({ size = 18 }: { size?: number }) {
 }
 import {
   STEPS_BY_PATH,
+  describeTextStyles,
   generatePromptFromVideo,
   isAbortError,
   ModelKeyPool,
@@ -74,15 +76,20 @@ import {
   detectPlatform,
   extractLinks,
   formatAllPrompts,
+  formatAudioBlock,
   formatOnScreenText,
   formatPromptFile,
   formatReelsCsv,
+  formatScenes,
   promptWithOnScreen,
   idFromUrl,
   withAccountStats,
+  type AudioAnalysis,
   type OnScreenSegment,
+  type Shot,
   type ReelInfo,
 } from "../lib/reel-format";
+import { applyTextStyles, fillMissingStyles } from "../lib/text-style";
 import { deleteFiles, getValue, loadFile, requestPersistence, saveFile, setValue } from "../lib/persist";
 import { ApiKeyDialog } from "./ApiKeyDialog";
 import { BrowserButtonDialog } from "./BrowserButtonDialog";
@@ -210,8 +217,12 @@ interface QueueItem {
   switchNote?: string;
   /** Work that runs alongside Gemini: account stats (Instagram) and on-screen text (OCR). */
   side?: Partial<Record<SideTaskName, SideTask>>;
-  /** Text shown on screen, read with local OCR. */
+  /** Text shown on screen, read with local OCR: placement, size and (AI-described) font. */
   onScreen?: OnScreenSegment[];
+  /** Camera shots between cuts (PySceneDetect). */
+  shots?: Shot[];
+  /** What can be heard: voice transcript, music (tempo, style), sound effects — local open-source analysis. */
+  audio?: AudioAnalysis;
 }
 
 /** What is saved between sessions: everything except the File object and its preview URL. */
@@ -227,7 +238,7 @@ interface Toast {
 }
 type Filter = "all" | "running" | "waiting" | "done" | "failed";
 
-type SideTaskName = "account" | "ocr";
+type SideTaskName = "account" | "ocr" | "audio";
 interface SideTask {
   state: "running" | "done" | "failed";
   startedAt: number;
@@ -251,7 +262,7 @@ function freshRunState(): Partial<QueueItem> {
     model: undefined,
     videoOnly: undefined,
     switchNote: undefined,
-    side: undefined, // on-screen text is kept: same video, same text
+    side: undefined, // on-screen text, cuts and audio are kept: same video, same results
   };
 }
 
@@ -338,12 +349,37 @@ function decodeReelInfo(header: string | null): ReelInfo | undefined {
 }
 
 /** On-screen text (captions, hooks, CTAs) via the local /api/ocr route (RapidOCR, offline). */
-async function readOnScreen(file: File, signal: AbortSignal): Promise<OnScreenSegment[]> {
+/** Voice, music and sound effects via the local /api/audio route (PANNs + faster-whisper + librosa, offline). */
+async function readAudio(file: File, signal: AbortSignal): Promise<AudioAnalysis> {
+  const res = await fetch("/api/audio", { method: "POST", body: file, signal });
+  const body = await res.json().catch(() => ({}));
+  if (res.status === 404 || res.status === 405) throw new Error("needs the app running on your computer");
+  if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+  return body as AudioAnalysis;
+}
+
+/**
+ * On-screen text (with placement and size) and camera cuts via the local /api/ocr route (RapidOCR +
+ * PySceneDetect, offline), then the captions' font/color from a small Gemini image request (best effort).
+ */
+async function readOnScreen(
+  file: File,
+  keys: string[],
+  signal: AbortSignal,
+): Promise<{ segments: OnScreenSegment[]; shots?: Shot[] }> {
   const res = await fetch("/api/ocr", { method: "POST", body: file, signal });
   const body = await res.json().catch(() => ({}));
   if (res.status === 404 || res.status === 405) throw new Error("needs the app running on your computer (pnpm dev)");
   if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
-  return body.segments ?? [];
+  let segments: OnScreenSegment[] = body.segments ?? [];
+  if (body.fontSheet) {
+    try {
+      segments = fillMissingStyles(applyTextStyles(segments, await describeTextStyles(body.fontSheet, keys, signal)));
+    } catch (e) {
+      if (signal.aborted || isAbortError(e)) throw e; // otherwise keep the text without its font
+    }
+  }
+  return { segments, shots: body.shots ?? undefined };
 }
 
 /** Downloads a TikTok / Instagram reel through the app's local /api/reel route (yt-dlp). */
@@ -719,9 +755,14 @@ export function VideoToPromptApp() {
               })),
             )
           : Promise.resolve();
-        const ocr = cur?.onScreen
+        const ocr = cur?.onScreen && cur.shots
           ? Promise.resolve()
-          : side(id, "ocr", () => readOnScreen(videoFile, signal)).then((segs) => segs && patch(id, { onScreen: segs }));
+          : side(id, "ocr", () => readOnScreen(videoFile, apiKeys, signal)).then(
+              (r) => r && patch(id, { onScreen: r.segments, shots: r.shots }),
+            );
+        const audio = cur?.audio
+          ? Promise.resolve()
+          : side(id, "audio", () => readAudio(videoFile, signal)).then((a) => a && patch(id, { audio: a }));
 
         const result = await generatePromptFromVideo({
           file: videoFile,
@@ -730,7 +771,7 @@ export function VideoToPromptApp() {
           onProgress: (ev) => patch(id, (it) => applyEvent(it, ev, Date.now())),
           getVideoOnly: () => muteVideo(videoFile, signal),
         });
-        await Promise.all([account, ocr]);
+        await Promise.all([account, ocr, audio]);
         patch(id, {
           status: "done",
           prompt: result.text,
@@ -913,14 +954,14 @@ export function VideoToPromptApp() {
   const allText = useMemo(
     () =>
       formatAllPrompts(
-        doneItems.map((it) => ({ title: itemBaseName(it), prompt: it.prompt!, info: it.info, onScreen: it.onScreen })),
+        doneItems.map((it) => ({ title: itemBaseName(it), prompt: it.prompt!, info: it.info, onScreen: it.onScreen, audio: it.audio, shots: it.shots })),
       ),
     [doneItems],
   );
   const csvText = useMemo(() => {
     const rows = doneItems
       .filter((it) => it.info)
-      .map((it) => ({ info: it.info!, promptFile: `${itemBaseName(it)}.txt`, onScreen: it.onScreen }));
+      .map((it) => ({ info: it.info!, promptFile: `${itemBaseName(it)}.txt`, onScreen: it.onScreen, audio: it.audio, shots: it.shots }));
     return rows.length ? formatReelsCsv(rows) : "";
   }, [doneItems]);
   const linksInText = useMemo(() => extractLinks(linkText).links.length, [linkText]);
@@ -1492,7 +1533,7 @@ function ItemCard(props: {
 
   const copy = async () => {
     if (!item.prompt) return;
-    await navigator.clipboard.writeText(promptWithOnScreen(item.prompt, item.onScreen));
+    await navigator.clipboard.writeText(promptWithOnScreen(item.prompt, item.onScreen, item.audio, item.shots));
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
   };
@@ -1600,7 +1641,7 @@ function ItemCard(props: {
                 <button
                   type="button"
                   onClick={() =>
-                    downloadText(`${itemBaseName(item)}.txt`, formatPromptFile(item.prompt ?? "", item.info, item.onScreen))
+                    downloadText(`${itemBaseName(item)}.txt`, formatPromptFile(item.prompt ?? "", item.info, item.onScreen, item.audio, item.shots))
                   }
                   className={`${btnGhost} px-2 py-1 text-xs`}
                 >
@@ -1624,6 +1665,12 @@ function ItemCard(props: {
 
       {item.status === "done" && item.prompt && expanded && (
         <div className="mt-3 rounded-xl border border-[var(--border)] bg-black/30 p-4">
+          {item.audio && (
+            <div className="mb-3 border-b border-[var(--border)] pb-3">
+              <h4 className="mb-1 text-xs font-semibold text-[var(--muted-foreground)]">Audio</h4>
+              <p className="whitespace-pre-wrap font-mono text-xs leading-relaxed">{formatAudioBlock(item.audio, item.info)}</p>
+            </div>
+          )}
           {item.onScreen && (
             <div className="mb-3 border-b border-[var(--border)] pb-3">
               <h4 className="mb-1 text-xs font-semibold text-[var(--muted-foreground)]">
@@ -1632,9 +1679,15 @@ function ItemCard(props: {
               <p className="whitespace-pre-wrap font-mono text-xs leading-relaxed">{formatOnScreenText(item.onScreen)}</p>
             </div>
           )}
-          <p className="whitespace-pre-wrap text-sm leading-relaxed">{promptWithOnScreen(item.prompt, item.onScreen)}</p>
+          {item.shots && (
+            <div className="mb-3 border-b border-[var(--border)] pb-3">
+              <h4 className="mb-1 text-xs font-semibold text-[var(--muted-foreground)]">Scenes and cuts</h4>
+              <p className="whitespace-pre-wrap font-mono text-xs leading-relaxed">{formatScenes(item.prompt, item.shots)}</p>
+            </div>
+          )}
+          <p className="whitespace-pre-wrap text-sm leading-relaxed">{promptWithOnScreen(item.prompt, item.onScreen, item.audio, item.shots)}</p>
           <a
-            href={seegenLink(promptWithOnScreen(item.prompt, item.onScreen))}
+            href={seegenLink(promptWithOnScreen(item.prompt, item.onScreen, item.audio, item.shots))}
             target="_blank"
             rel="noopener noreferrer"
             className="mt-4 inline-flex items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-[#6366f1] to-[#8b5cf6] px-3 py-2 text-xs font-semibold text-white transition hover:opacity-95"
@@ -1647,7 +1700,7 @@ function ItemCard(props: {
   );
 }
 
-const SIDE_LABEL: Record<SideTaskName, string> = { account: "Account stats", ocr: "On-screen text" };
+const SIDE_LABEL: Record<SideTaskName, string> = { account: "Account stats", ocr: "On-screen text and cuts", audio: "Sounds and voice" };
 
 /** Account stats and on-screen text run alongside Gemini; each shows its own state and timer. */
 function SideTasks({ item, now }: { item: QueueItem; now: number }) {
@@ -1657,7 +1710,15 @@ function SideTasks({ item, now }: { item: QueueItem; now: number }) {
     <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-xs">
       {entries.map(([name, t]) => {
         const secs = formatDuration((t.endedAt ?? now) - t.startedAt);
-        const extra = name === "ocr" && t.state === "done" && item.onScreen ? ` · ${item.onScreen.length} line${item.onScreen.length === 1 ? "" : "s"}` : "";
+        const a = item.audio;
+        const extra =
+          t.state !== "done"
+            ? ""
+            : name === "ocr" && item.onScreen
+              ? ` · ${item.onScreen.length} line${item.onScreen.length === 1 ? "" : "s"}${item.shots ? ` · ${item.shots.length} shot${item.shots.length === 1 ? "" : "s"}` : ""}`
+              : name === "audio" && a
+                ? ` · ${a.noAudio ? "no sound" : [a.music ? `music${a.music.bpm ? ` ${a.music.bpm} BPM` : ""}` : "no music", `${a.voice.length} voice`, `${a.effects.length} effects`].join(", ")}`
+                : "";
         return (
           <span key={name} className={`inline-flex items-center gap-1 ${t.state === "failed" ? "text-amber-200" : ""}`} title={t.note}>
             {t.state === "running" ? (
@@ -1693,6 +1754,7 @@ function ReelDetails({ info }: { info: ReelInfo }) {
     [MessageCircle, "comments", fmt(info.comments)],
     [Share2, "shares", fmt(info.shares)],
     [Bookmark, "saves", fmt(info.saves)],
+    [Music, "sound", info.music ?? null],
     [Calendar, "posted", info.uploadDate ?? null],
     [Clock, "duration", typeof info.duration === "number" ? `${Math.round(info.duration)}s` : null],
   ];

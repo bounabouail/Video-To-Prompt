@@ -50,30 +50,91 @@ and description. **Reel stats (.csv)** exports the same details as a spreadsheet
   [instaloader](https://github.com/instaloader/instaloader): `python -m pip install -U instaloader`. Looked up once
   per account; if Instagram rate-limits the lookup, the reel is still processed and the lines say `n/a`.
 - What's public without logging in: TikTok gives views, likes, comments, shares and saves; Instagram gives likes,
-  comments, followers and the latest post date. Not available: TikTok followers, Instagram views/shares, and an
-  account's total post count or first post date (that would mean paging through the whole feed). Optionally set
-  `YTDLP_COOKIES_FROM_BROWSER=chrome` in `.env.local` to let yt-dlp use your browser's login for reels Instagram
-  hides from logged-out visitors.
+  comments, followers and the latest post date.
 
-## On-screen text (free, offline)
+### Instagram views (with your login)
+
+Instagram only shows a reel's **views** to logged-in visitors. To get them, give the app your Instagram login as
+a `cookies.txt` file:
+
+1. In Chrome/Edge, install the open-source extension **Get cookies.txt LOCALLY**.
+2. Open <https://www.instagram.com> while signed in (a spare account is safer: Instagram can limit accounts that
+   look automated).
+3. Click the extension → **Export** (current site only) and save the file as `instagram-cookies.txt` in this
+   project folder (or set `INSTAGRAM_COOKIES_FILE=C:\path\to\file.txt` in `.env.local`).
+
+That's all: yt-dlp then reads views (Instagram's play count, through the small plugin in `scripts/ytdlp-plugins`)
+and instaloader sends the same session with account lookups, which stops most "refused" lookups. (An account's
+total post count still isn't available: Instagram answers that logged-in query with an anti-automation check.) `pnpm batch --enrich`
+refetches views once for reels that don't have them, and `COMMENTS_VS_TEXT.md` switches to comments per 1,000
+views. The file is your session: keep it private (it's in `.gitignore`); signing out of Instagram in that browser
+makes it stop working, so export it again then. (Chrome/Edge/Brave cookies can't be read directly on Windows,
+which is why the file is needed.)
+
+## On-screen text, its look, and the cuts (free)
 
 Captions, hooks and CTAs burned into the video are read with [RapidOCR](https://github.com/RapidAI/RapidOCR) on
-your computer and added to each `.txt` as timed lines, plus an `on_screen_text` column in `reels.csv`:
+your computer and added to each `.txt` with **where they sit, how big they are and their font**:
 
 ```
 ON-SCREEN TEXT:
+Look: mostly top center · text 90-117 px tall on a 1080-px-wide frame (median 108 px) · bold Proxima Nova (sans-serif), white, black outline
 0-4s: Do NOT let a tradesman see this..
-12-14s: Comment "Handy" to get yours!
+      top center · large, 90 px · 2 lines
+12-13s: Comment "Handy" to get yours!
+      top center · extra large, 108 px · 2 lines
 ```
 
-Tools: Python with `python -m pip install -U rapidocr onnxruntime`, and ffmpeg. It samples 1 frame per second,
-skips frames that didn't change, and runs **at the same time as Gemini**, so it adds no waiting. In the app it needs
-`pnpm dev` (local); in the script turn it off with `--no-ocr`.
+- **Placement and size** come from each caption's detected text box: top/middle/bottom × left/center/right, and
+  the line height in px on a 1080-px-wide frame (≈ the font size to recreate it), plus small/medium/large.
+- **Font, weight, color, outline, shadow and background box**: the caption crops are stacked into one small image
+  and described by Gemini (Flash-Lite first, then Gemma, so it barely touches your prompt quota). A font name is
+  the closest well-known match, not a guaranteed identification.
+- **Scenes and cuts**: [PySceneDetect](https://github.com/Breakthrough/PySceneDetect) finds every camera cut. The
+  `SCENES:` block lists the prompt's scenes with their length (shortest / longest / average) and how many shots
+  each has, then every shot with its start, end and length; each prompt scene also gets ` Cuts: …`.
+- `reels.csv` gains `text_position`, `text_size_px`, `text_font`, `text_look`, `comment_cta`, `comment_cta_word`,
+  `shots`, `shot_min_s`, `shot_max_s`, `shot_avg_s` and `comments_per_1k_likes`.
+
+Tools: Python with `python -m pip install -U rapidocr onnxruntime scenedetect`, and ffmpeg. It samples 1 frame
+per second, skips frames that didn't change, and runs **at the same time as Gemini**. In the app it needs the app
+running locally; in the script turn it off with `--no-ocr`.
+
+### Comments vs on-screen text
+
+With reel details (links or `--enrich`), the batch writes `COMMENTS_VS_TEXT.md`: comments per 1,000 likes for
+reels that ask for a comment on screen, only in the description, or not at all; how each on-screen ask is shown
+(when it appears, for how long, size, position); and which text features move with comments (rank correlation).
+
+## Sounds and voice (free, offline)
+
+Each video's audio is analysed on your computer with open-source tools and written to its `.txt`: an `AUDIO:`
+block, plus each scene of the prompt gets ` Audio: …` for what is heard during it. `reels.csv` gains `music`,
+`music_bpm`, `music_style`, `voice_language`, `voice_transcript` and `sound_effects`.
+
+```
+AUDIO:
+Music: "original sound" by tiff (TikTok sound) · 0-11s · about 75 BPM · Pop music, Rhythm and blues
+Voice (English):
+  0-2s: "3, 2, 1"
+Sound effects: 8-10s tools
+```
+
+| What | Tool |
+|---|---|
+| When music, speech and sound effects happen (AudioSet's 527 sounds) | [PANNs](https://github.com/qiuqiangkong/panns_inference) |
+| What is said (transcript, language), kept apart from sung lyrics | [faster-whisper](https://github.com/SYSTRAN/faster-whisper) (`small`; `V2P_WHISPER_MODEL=medium` for harder audio) |
+| Music tempo (BPM) and beats | [librosa](https://librosa.org) |
+| Song name | TikTok's own sound name, via yt-dlp (Instagram doesn't share it) |
+
+Setup, once (about 1 GB): run `scripts\setup-audio.cmd`. It creates a separate Python environment in
+`%USERPROFILE%\.v2p\venv` (PyTorch's file paths are too long for the Microsoft Store Python) and downloads the
+PANNs and Whisper models. Runs alongside Gemini (about 7-20 s per reel); turn off in the script with `--no-audio`.
 
 ## Speed
 
 - 2 videos are processed at once (script: `--parallel N`, up to 4).
-- Account stats and on-screen text run alongside Gemini instead of before it.
+- Account stats, on-screen text, cuts and audio run alongside Gemini instead of before it.
 - Per-minute limits wait exactly as long as Gemini asks; overloaded models are left after 2 tries.
 
 ## Limits, backup keys and auto-switch
@@ -107,7 +168,8 @@ pnpm batch --enrich "path/to/prompts-folder" # add reel details to prompts of <a
 Writes one `.txt` per video, `ALL_PROMPTS.txt` and `reels.csv`; re-running skips finished items. Put
 `GEMINI_API_KEY=...` (or `GEMINI_API_KEYS=key1,key2`) in `.env.local`; `--model <id>` picks the first model,
 `--no-switch` stays on it, `--parallel N` sets how many videos run at once, `--no-ocr` skips on-screen text.
-`--enrich` also adds on-screen text when the original video sits next to the prompts folder.
+`--enrich` also adds on-screen text (with its look), cuts and audio when the original video sits next to the
+prompts folder, and writes `COMMENTS_VS_TEXT.md`.
 
 ## Always on (Windows, no window)
 

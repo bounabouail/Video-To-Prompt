@@ -54,6 +54,12 @@ async function findPython(): Promise<string[]> {
   throw new Error("instaloader is not installed. Install it with:  python -m pip install -U instaloader");
 }
 
+/** Your Instagram login (cookies.txt), the same file yt-dlp uses (see ytdlp.ts instagramCookiesFile). */
+function cookiesFile(projectRoot?: string): string | null {
+  const p = process.env.INSTAGRAM_COOKIES_FILE?.trim() || path.join(projectRoot ?? process.env.V2P_ROOT ?? process.cwd(), "instagram-cookies.txt");
+  return fs.existsSync(p) ? p : null;
+}
+
 function scriptPath(projectRoot?: string): string {
   const p = path.join(projectRoot ?? process.cwd(), "scripts", "ig_profile.py");
   if (!fs.existsSync(p)) throw new Error(`Missing ${p}`);
@@ -78,7 +84,8 @@ export function fetchInstagramProfile(username: string, projectRoot?: string): P
 async function lookupOnce(key: string, projectRoot?: string): Promise<InstagramProfile> {
   {
     const py = await findPython();
-    const r = await run(py[0], [...py.slice(1), scriptPath(projectRoot), key], TIMEOUT_MS);
+    const cookies = cookiesFile(projectRoot);
+    const r = await run(py[0], [...py.slice(1), scriptPath(projectRoot), key, ...(cookies ? ["--cookies", cookies] : [])], TIMEOUT_MS);
     const line = r.stdout.trim().split(/\r?\n/).pop() ?? "";
     let out: Record<string, unknown>;
     try {

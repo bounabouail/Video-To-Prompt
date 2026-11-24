@@ -4,6 +4,7 @@
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { Platform, ReelInfo } from "../reel-format";
 
@@ -50,13 +51,39 @@ function run(cmd: string, args: string[], timeoutMs = TIMEOUT_MS, signal?: Abort
   });
 }
 
+const projectRoot = () => process.env.V2P_ROOT || process.cwd();
+
 /**
- * Optional: YTDLP_COOKIES_FROM_BROWSER=chrome (or edge, firefox…) lets yt-dlp use that browser's
- * login, for reels Instagram hides from logged-out visitors. Off unless the user sets it.
+ * Your Instagram login as a cookies.txt (exported from your browser): INSTAGRAM_COOKIES_FILE, or
+ * instagram-cookies.txt in the project folder. With it, Instagram returns reel views (play count) and the
+ * total post count. Never committed (.gitignore).
  */
-function cookieArgs(): string[] {
-  const b = process.env.YTDLP_COOKIES_FROM_BROWSER?.trim();
-  return b ? ["--cookies-from-browser", b] : [];
+export function instagramCookiesFile(): string | null {
+  const p = process.env.INSTAGRAM_COOKIES_FILE?.trim() || path.join(projectRoot(), "instagram-cookies.txt");
+  return fs.existsSync(p) ? p : null;
+}
+
+/**
+ * Extra yt-dlp arguments: the plugin that turns Instagram's play count into views (scripts/ytdlp-plugins), and a
+ * login when one is set up — YTDLP_COOKIES_FROM_BROWSER=firefox, or the Instagram cookies.txt. yt-dlp rewrites the
+ * cookie file it is given, so each run gets its own copy (two reels at once would otherwise clash).
+ */
+function loginArgs(url: string): { args: string[]; cleanup: () => void } {
+  const args: string[] = [];
+  let cleanup = () => {};
+  const plugins = path.join(projectRoot(), "scripts", "ytdlp-plugins");
+  if (fs.existsSync(plugins)) args.push("--plugin-dirs", plugins);
+  const browser = process.env.YTDLP_COOKIES_FROM_BROWSER?.trim();
+  const file = /instagram\.com/i.test(url) ? instagramCookiesFile() : null;
+  if (browser) {
+    args.push("--cookies-from-browser", browser);
+  } else if (file) {
+    const copy = path.join(os.tmpdir(), `v2p-cookies-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`);
+    fs.copyFileSync(file, copy);
+    args.push("--cookies", copy);
+    cleanup = () => fs.rmSync(copy, { force: true });
+  }
+  return { args, cleanup };
 }
 
 let cachedCmd: string[] | null = null;
@@ -103,7 +130,7 @@ function friendlyYtDlpError(stderr: string, url: string): string {
   if (/empty media response|login required|rate-limit reached|requested content is not available|cookies/i.test(err)) {
     return (
       "Instagram didn't show this reel to a logged-out visitor (it may be age-restricted or limited, or Instagram is " +
-      "rate-limiting). Try again later, or set YTDLP_COOKIES_FROM_BROWSER=chrome in .env.local to use your browser's login."
+      "rate-limiting). Try again later, or add your Instagram login as instagram-cookies.txt in the project folder (see README)."
     );
   }
   if (/private/i.test(err)) return `This post is private. (${url})`;
@@ -152,6 +179,10 @@ export function toReelInfo(d: Record<string, unknown>, inputUrl: string): ReelIn
     shares: n(d.repost_count),
     saves: n(d.save_count),
     description: typeof d.description === "string" ? d.description : typeof d.title === "string" ? d.title : undefined,
+    music:
+      typeof d.track === "string" && d.track
+        ? `"${d.track}"${typeof d.artist === "string" && d.artist ? ` by ${d.artist}` : ""}`
+        : undefined,
     uploadDate: date,
     duration: n(d.duration),
   };
@@ -161,7 +192,10 @@ export function toReelInfo(d: Record<string, unknown>, inputUrl: string): ReelIn
 export async function fetchReelInfo(url: string, signal?: AbortSignal): Promise<ReelInfo> {
   if (!isAllowedReelUrl(url)) throw new Error(`Not a TikTok or Instagram link: ${url}`);
   const cmd = await findYtDlp();
-  const r = await runWithNetworkRetry(cmd, [...cookieArgs(), "-J", "--skip-download", "--no-playlist", "--no-progress", "--", url], signal);
+  const login = loginArgs(url);
+  const r = await runWithNetworkRetry(cmd, [...login.args, "-J", "--skip-download", "--no-playlist", "--no-progress", "--", url], signal).finally(
+    login.cleanup,
+  );
   if (r.code !== 0) throw new Error(friendlyYtDlpError(r.stderr, url));
   return toReelInfo(JSON.parse(r.stdout), url);
 }
@@ -175,8 +209,9 @@ export async function downloadReel(
   if (!isAllowedReelUrl(url)) throw new Error(`Not a TikTok or Instagram link: ${url}`);
   const cmd = await findYtDlp();
   fs.mkdirSync(outDir, { recursive: true });
+  const login = loginArgs(url);
   const args = [
-    ...cookieArgs(),
+    ...login.args,
     "--no-playlist",
     "--no-progress",
     "--write-info-json",
@@ -188,7 +223,7 @@ export async function downloadReel(
     "--print", "after_move:filepath",
     "--", url,
   ];
-  const r = await runWithNetworkRetry(cmd, args, signal);
+  const r = await runWithNetworkRetry(cmd, args, signal).finally(login.cleanup);
   if (signal?.aborted) throw new DOMException("Stopped", "AbortError");
   if (r.code !== 0) throw new Error(friendlyYtDlpError(r.stderr, url));
   const filePath = r.stdout.trim().split(/\r?\n/).filter(Boolean).pop();

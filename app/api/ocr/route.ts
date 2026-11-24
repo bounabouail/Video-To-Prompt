@@ -1,5 +1,6 @@
-// POST /api/ocr  (body: the video bytes)  → { segments: [{ start, end, text }] } — the text shown on screen,
-// read with RapidOCR on this computer (free, offline). Local use only, like /api/reel.
+// POST /api/ocr  (body: the video bytes)  → { segments, shots, fontSheet } — the text shown on screen with its
+// placement and size (RapidOCR) and the camera cuts (PySceneDetect), read on this computer (free, offline).
+// Local use only, like /api/reel.
 
 import fs from "node:fs";
 import os from "node:os";
@@ -22,8 +23,7 @@ export async function POST(request: Request) {
   const file = path.join(dir, "video.mp4");
   try {
     fs.writeFileSync(file, bytes);
-    const segments = await readOnScreenText(file, undefined, request.signal);
-    return Response.json({ segments });
+    return Response.json(await readOnScreenText(file, undefined, request.signal));
   } catch (e) {
     return Response.json({ error: e instanceof Error ? e.message : String(e) }, { status: 502 });
   } finally {

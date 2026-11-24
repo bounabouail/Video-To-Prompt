@@ -11,3 +11,9 @@ instaloader
 # On-screen text (captions, hooks, CTAs), offline OCR
 rapidocr
 onnxruntime
+
+# Camera cuts / shot lengths (uses the OpenCV that rapidocr installs)
+scenedetect
+
+# Sounds and voice (PyTorch, PANNs, faster-whisper, librosa) live in their own environment:
+# run scripts\setup-audio.cmd once instead of installing them here.

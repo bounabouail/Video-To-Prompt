@@ -42,3 +42,7 @@ next-env.d.ts
 
 # background server logs (scripts/server.ps1)
 /logs/
+
+# your Instagram login for views (never commit)
+instagram-cookies.txt
+*cookies*.txt

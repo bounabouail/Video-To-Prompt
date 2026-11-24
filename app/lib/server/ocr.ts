@@ -4,7 +4,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import type { OnScreenSegment } from "../reel-format";
+import type { OnScreenSegment, Shot } from "../reel-format";
 
 const TIMEOUT_MS = 5 * 60 * 1000;
 let pythonCmd: string[] | null = null;
@@ -44,19 +44,29 @@ async function findPython(): Promise<string[]> {
   throw new Error("RapidOCR is not installed. Install it with:  python -m pip install -U rapidocr onnxruntime");
 }
 
-/** Reads the text shown on screen, as timed segments. */
-export async function readOnScreenText(videoPath: string, projectRoot?: string, signal?: AbortSignal): Promise<OnScreenSegment[]> {
+export interface VideoText {
+  /** Timed captions, each with its blocks' placement and size. */
+  segments: OnScreenSegment[];
+  /** Camera shots between cuts (PySceneDetect); null when scenedetect isn't installed. */
+  shots: Shot[] | null;
+  /** JPEG (base64) of the caption crops, numbered, for the AI font description; null when there's no text. */
+  fontSheet: string | null;
+  duration?: number;
+}
+
+/** Reads the text shown on screen (timed, with placement and size) and the camera cuts. */
+export async function readOnScreenText(videoPath: string, projectRoot?: string, signal?: AbortSignal): Promise<VideoText> {
   const script = path.join(projectRoot ?? process.cwd(), "scripts", "ocr_video.py");
   if (!fs.existsSync(script)) throw new Error(`Missing ${script}`);
   const py = await findPython();
   const r = await run(py[0], [...py.slice(1), script, videoPath], TIMEOUT_MS, signal);
   const line = r.stdout.trim().split(/\r?\n/).pop() ?? "";
-  let out: { segments?: OnScreenSegment[]; error?: string };
+  let out: Partial<VideoText> & { error?: string };
   try {
     out = JSON.parse(line);
   } catch {
     throw new Error(r.code === null ? "On-screen text reading timed out." : `OCR failed: ${(r.stderr || line).trim().slice(-200)}`);
   }
   if (out.error) throw new Error(out.error);
-  return out.segments ?? [];
+  return { segments: out.segments ?? [], shots: out.shots ?? null, fontSheet: out.fontSheet ?? null, duration: out.duration };
 }

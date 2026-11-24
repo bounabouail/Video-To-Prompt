@@ -21,12 +21,15 @@ import { VIDEO_TO_PROMPT_INSTRUCTION } from "../app/lib/prompt-template.ts";
 import { ModelKeyPool, isAllLimitsError, modelChain, needsVideoOnly, runWithFallback } from "../app/lib/quota.ts";
 import os from "node:os";
 import { spawnSync } from "node:child_process";
-import { extractLinks, formatPromptFile, formatReelsCsv, promptFromFile, withAccountStats } from "../app/lib/reel-format.ts";
-import { downloadReel, fetchReelInfo, probeDuration } from "../app/lib/server/ytdlp.ts";
+import { commentAnalysisReport, extractLinks, formatPromptFile, formatReelsCsv, promptFromFile, withAccountStats } from "../app/lib/reel-format.ts";
+import { downloadReel, fetchReelInfo, instagramCookiesFile, probeDuration } from "../app/lib/server/ytdlp.ts";
 import { fetchInstagramProfile } from "../app/lib/server/instagram-profile.ts";
 import { readOnScreenText } from "../app/lib/server/ocr.ts";
+import { TEXT_STYLE_INSTRUCTION, TEXT_STYLE_MODELS, applyTextStyles, fillMissingStyles, parseTextStyles } from "../app/lib/text-style.ts";
+import { analyzeAudio } from "../app/lib/server/audio.ts";
 
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+process.env.V2P_ROOT ??= PROJECT_ROOT; // where ytdlp.ts finds the views plugin and instagram-cookies.txt
 
 /** Adds followers / latest post (instaloader) to an Instagram reel's details. Never throws. */
 async function addAccountStats(info) {
@@ -49,6 +52,7 @@ const SAMPLING_FPS = 2;
 const PAUSE_BETWEEN_MS = 1000;
 const ALL_FILE = "ALL_PROMPTS.txt";
 const CSV_FILE = "reels.csv";
+const ANALYSIS_FILE = "COMMENTS_VS_TEXT.md";
 const META_FILE = ".reels.json"; // link -> txt file, txt file -> reel details
 
 // ---------- args ----------
@@ -67,6 +71,7 @@ const flag = (name) => {
 const enrich = flag("--enrich");
 const autoSwitch = !flag("--no-switch"); // on by default: continue with the next free model when one runs out
 const ocrOn = !flag("--no-ocr"); // on by default: read on-screen text locally (RapidOCR), alongside Gemini
+const audioOn = !flag("--no-audio"); // on by default: voice, music, sound effects (PANNs + faster-whisper), alongside Gemini
 const PARALLEL = Math.max(1, Math.min(4, Number(take("--parallel") ?? 2) || 2)); // videos processed at once
 const [input, outArg] = args;
 if (!input) {
@@ -83,13 +88,15 @@ const safeName = (s) => s.replace(/[<>:"/\\|?*\x00-\x1f]+/g, "_").replace(/\s+/g
 // ---------- Gemini (with key + model fallback) ----------
 
 let pool = null;
-function getPool() {
-  if (pool) return pool;
-  // GEMINI_API_KEYS=key1,key2 (comma / space / newline separated) and/or GEMINI_API_KEY=key
-  const keys = [process.env.GEMINI_API_KEYS, process.env.GEMINI_API_KEY]
+// GEMINI_API_KEYS=key1,key2 (comma / space / newline separated) and/or GEMINI_API_KEY=key
+const apiKeys = () =>
+  [process.env.GEMINI_API_KEYS, process.env.GEMINI_API_KEY]
     .filter(Boolean)
     .flatMap((v) => v.split(/[\s,;]+/))
     .filter(Boolean);
+function getPool() {
+  if (pool) return pool;
+  const keys = apiKeys();
   if (!keys.length) {
     console.error("Missing Gemini API key. Add it to .env.local:  GEMINI_API_KEY=your-key  (or GEMINI_API_KEYS=key1,key2)");
     process.exit(1);
@@ -190,8 +197,13 @@ function writeCombined(outDir, meta, order) {
     .map((f) => `==================== ${f.replace(/\.txt$/, "")} ====================\n\n${fs.readFileSync(path.join(outDir, f), "utf8").trim()}\n`)
     .join("\n\n");
   fs.writeFileSync(path.join(outDir, ALL_FILE), all, "utf8");
-  const rows = txts.filter((f) => meta.info[f]).map((f) => ({ info: meta.info[f], promptFile: f, onScreen: meta.ocr?.[f] }));
+  const rows = txts.filter((f) => meta.info[f]).map((f) => ({ info: meta.info[f], promptFile: f, onScreen: meta.ocr?.[f], audio: meta.audio?.[f], shots: meta.shots?.[f] }));
   if (rows.length) fs.writeFileSync(path.join(outDir, CSV_FILE), formatReelsCsv(rows), "utf8");
+  // How comments relate to the on-screen text (needs comment counts, i.e. links / --enrich).
+  if (rows.filter((r) => r.info.comments !== undefined).length >= 3) {
+    const report = commentAnalysisReport(rows.map((r) => ({ name: r.promptFile.replace(/\.txt$/, ""), info: r.info, onScreen: r.onScreen, shots: r.shots })));
+    fs.writeFileSync(path.join(outDir, ANALYSIS_FILE), report, "utf8");
+  }
   return { prompts: txts.length, rows: rows.length };
 }
 
@@ -224,11 +236,57 @@ async function forEachParallel(items, work) {
   return items.filter((_, i) => !started.has(i));
 }
 
-/** On-screen text with local OCR; never throws (a failure just leaves it out). */
+/** Voice, music and sound effects with local open-source tools; never throws (a failure just leaves it out). */
+async function audioFor(filePath, tag) {
+  if (!audioOn) return undefined;
+  try {
+    return await analyzeAudio(filePath, PROJECT_ROOT);
+  } catch (e) {
+    console.log(`   ${tag}: audio skipped — ${e.message}`);
+    return undefined;
+  }
+}
+
+/** Font, weight, color and outline of the captions, from their crop sheet (small Gemini/Gemma image request). */
+let stylePool = null;
+async function textStylesFor(sheet, tag) {
+  const keys = apiKeys();
+  if (!sheet || !keys.length) return new Map();
+  stylePool ??= new ModelKeyPool(TEXT_STYLE_MODELS, keys);
+  try {
+    const { value } = await runWithFallback({
+      pool: stylePool,
+      getStatus: (e) => (typeof e?.status === "number" ? e.status : undefined),
+      isAbort: () => false,
+      sleep,
+      onEvent: () => {},
+      run: async (a) => {
+        const res = await new GoogleGenAI({ apiKey: a.key }).models.generateContent({
+          model: a.model,
+          contents: [{ role: "user", parts: [{ inlineData: { mimeType: "image/jpeg", data: sheet } }, { text: TEXT_STYLE_INSTRUCTION }] }],
+        });
+        const styles = parseTextStyles(res.text ?? "");
+        if (!styles.size) throw new Error("no font description in the reply");
+        return styles;
+      },
+    });
+    return value;
+  } catch (e) {
+    console.log(`   ${tag}: font description skipped — ${e.message}`);
+    return new Map();
+  }
+}
+
+/**
+ * On-screen text with its placement, size and font, plus the camera cuts. Local OCR + PySceneDetect, then one
+ * small image request for the fonts. Never throws (a failure just leaves it out).
+ */
 async function ocrFor(filePath, tag) {
   if (!ocrOn) return undefined;
   try {
-    return await readOnScreenText(filePath, PROJECT_ROOT);
+    const vt = await readOnScreenText(filePath, PROJECT_ROOT);
+    const styles = await textStylesFor(vt.fontSheet, tag);
+    return { segments: fillMissingStyles(applyTextStyles(vt.segments, styles)), shots: vt.shots ?? undefined };
   } catch (e) {
     console.log(`   ${tag}: on-screen text skipped — ${e.message}`);
     return undefined;
@@ -243,6 +301,7 @@ async function runFolder() {
   const videos = fs.readdirSync(input).filter((f) => VIDEO_EXT.has(path.extname(f).toLowerCase())).sort();
   const meta = loadMeta(outDir);
   meta.ocr ??= {};
+  meta.audio ??= {};
   console.log(`${videos.length} videos  ·  model ${model}  ·  ${PARALLEL} at a time${ocrOn ? " + on-screen text" : ""}  ·  output ${outDir}\n`);
   const failed = [];
   let done = 0;
@@ -258,9 +317,12 @@ async function runFolder() {
     try {
       const t0 = Date.now();
       const file = path.join(input, name);
-      const [r, onScreen] = await Promise.all([promptFor(file), ocrFor(file, tag)]);
+      const [r, vt, audio] = await Promise.all([promptFor(file), ocrFor(file, tag), audioFor(file, tag)]);
+      const onScreen = vt?.segments;
       if (onScreen) meta.ocr[txt] = onScreen;
-      fs.writeFileSync(path.join(outDir, txt), formatPromptFile(r.text, meta.info[txt], onScreen), "utf8");
+      if (vt?.shots) (meta.shots ??= {})[txt] = vt.shots;
+      if (audio) meta.audio[txt] = audio;
+      fs.writeFileSync(path.join(outDir, txt), formatPromptFile(r.text, meta.info[txt], onScreen, audio, vt?.shots), "utf8");
       (meta.models ??= {})[txt] = r.model;
       saveMeta(outDir, meta);
       done++;
@@ -293,6 +355,7 @@ async function runLinks() {
   if (skipped.length) console.log(`Skipping ${skipped.length} non-TikTok/Instagram link(s): ${skipped.join(", ")}`);
   const meta = loadMeta(outDir);
   meta.ocr ??= {};
+  meta.audio ??= {};
   console.log(`${links.length} links  ·  model ${model}  ·  ${PARALLEL} at a time${ocrOn ? " + on-screen text" : ""}  ·  output ${outDir}\n`);
   const failed = [];
   const order = new Array(links.length);
@@ -321,12 +384,15 @@ async function runLinks() {
       const { filePath } = dl;
       const tDl = ((Date.now() - t0) / 1000).toFixed(0);
       // Account lookup, Gemini and OCR don't depend on each other: run them together.
-      const [{ info }, r, onScreen] = await Promise.all([addAccountStats(dl.info), promptFor(filePath), ocrFor(filePath, tag)]);
+      const [{ info }, r, vt, audio] = await Promise.all([addAccountStats(dl.info), promptFor(filePath), ocrFor(filePath, tag), audioFor(filePath, tag)]);
+      const onScreen = vt?.segments;
       const txt = `${safeName(`${info.account ?? info.platform}_${info.id ?? i + 1}`)}.txt`;
-      fs.writeFileSync(path.join(outDir, txt), formatPromptFile(r.text, info, onScreen), "utf8");
+      fs.writeFileSync(path.join(outDir, txt), formatPromptFile(r.text, info, onScreen, audio, vt?.shots), "utf8");
       meta.byUrl[url] = txt;
       meta.info[txt] = info;
       if (onScreen) meta.ocr[txt] = onScreen;
+      if (vt?.shots) (meta.shots ??= {})[txt] = vt.shots;
+      if (audio) meta.audio[txt] = audio;
       (meta.models ??= {})[txt] = r.model;
       saveMeta(outDir, meta);
       order[i] = txt;
@@ -361,7 +427,7 @@ async function runEnrich() {
   const meta = loadMeta(outDir);
   const txts = fs.readdirSync(outDir).filter((f) => f.endsWith(".txt") && f !== ALL_FILE).sort();
   console.log(
-    `${txts.length} prompt files  ·  reel details (yt-dlp) + account stats (instaloader)${ocrOn ? " + on-screen text (RapidOCR)" : ""}, no Gemini calls\n`,
+    `${txts.length} prompt files  ·  reel details (yt-dlp) + account stats (instaloader)${ocrOn ? " + on-screen text (RapidOCR)" : ""}${audioOn ? " + audio (PANNs, Whisper)" : ""}, no Gemini calls\n`,
   );
   meta.flags ??= {};
   const failed = [];
@@ -383,9 +449,12 @@ async function runEnrich() {
       reel: prev?.likes !== undefined || prev?.comments !== undefined, // filled by an earlier --enrich
       account: false,
     });
-    if (flags.reel && flags.account && (flags.ocr || !ocrOn)) {
+    // With your Instagram login (instagram-cookies.txt), fetch the reel once more for its views.
+    const loggedIn = !!instagramCookiesFile();
+    if (loggedIn && !flags.loginViews && prev?.views === undefined) flags.reel = false;
+    if (flags.reel && flags.account && (flags.textStyle || !ocrOn) && (flags.audio || !audioOn)) {
       // Nothing new to fetch, but re-export so the file follows the current format.
-      fs.writeFileSync(path.join(outDir, f), formatPromptFile(promptFromFile(text), meta.info[f], meta.ocr?.[f]), "utf8");
+      fs.writeFileSync(path.join(outDir, f), formatPromptFile(promptFromFile(text), meta.info[f], meta.ocr?.[f], meta.audio?.[f], meta.shots?.[f]), "utf8");
       console.log(`${tag}  — already has details (re-exported)`);
       done++;
       continue;
@@ -404,8 +473,10 @@ async function runEnrich() {
           await sleep(10_000);
           fetched = await fetchReelInfo(url);
         }
-        info = { ...info, ...fetched };
+        // Keep what's already known (followers, posts…) when this lookup doesn't have it.
+        info = { ...info, ...Object.fromEntries(Object.entries(fetched).filter(([, v]) => v !== undefined)) };
         flags.reel = true;
+        if (loggedIn) flags.loginViews = true;
       } catch (e) {
         problems.push(`reel: ${e.message}`);
       }
@@ -428,21 +499,39 @@ async function runEnrich() {
       flags.reel = true;
     }
 
-    // 3) On-screen text from the local copy of the video (RapidOCR, offline).
-    if (ocrOn && !flags.ocr) {
+    // 3) On-screen text (placement, size, font) and camera cuts from the local copy of the video.
+    if (ocrOn && !flags.textStyle) {
       const local = path.join(videoDir, `${base}.mp4`);
       if (fs.existsSync(local)) {
-        const segs = await ocrFor(local, f);
-        if (segs) {
-          (meta.ocr ??= {})[f] = segs;
+        const vt = await ocrFor(local, f);
+        if (vt) {
+          (meta.ocr ??= {})[f] = vt.segments;
+          if (vt.shots) (meta.shots ??= {})[f] = vt.shots;
           flags.ocr = true;
+          // Done when the fonts were described (or there's no text to describe).
+          flags.textStyle = vt.segments.every((s) => (s.blocks ?? []).every((b) => b.style));
+          if (!flags.textStyle) problems.push("fonts: not described this time (Gemini limit?), re-run to add them");
         }
       } else {
-        flags.ocr = true; // no local video to read
+        flags.ocr = flags.textStyle = true; // no local video to read
       }
     }
 
-    fs.writeFileSync(path.join(outDir, f), formatPromptFile(promptFromFile(text), info, meta.ocr?.[f]), "utf8");
+    // 4) Voice, music and sound effects from the local copy of the video (PANNs + faster-whisper + librosa).
+    if (audioOn && !flags.audio) {
+      const local = path.join(videoDir, `${base}.mp4`);
+      if (fs.existsSync(local)) {
+        const a = await audioFor(local, f);
+        if (a) {
+          (meta.audio ??= {})[f] = a;
+          flags.audio = true;
+        }
+      } else {
+        flags.audio = true; // no local video to listen to
+      }
+    }
+
+    fs.writeFileSync(path.join(outDir, f), formatPromptFile(promptFromFile(text), info, meta.ocr?.[f], meta.audio?.[f], meta.shots?.[f]), "utf8");
     meta.info[f] = info;
     meta.byUrl[url] = f;
     saveMeta(outDir, meta);
@@ -452,6 +541,8 @@ async function runEnrich() {
       info.latestPostDate && `latest post ${info.latestPostDate}`,
       fmt(info.likes, "likes"),
       meta.ocr?.[f] && `${meta.ocr[f].length} on-screen text lines`,
+      meta.shots?.[f] && `${meta.shots[f].length} shots`,
+      meta.audio?.[f] && `audio: ${[meta.audio[f].music ? `music${meta.audio[f].music.bpm ? ` ${meta.audio[f].music.bpm} BPM` : ""}` : "no music", `${meta.audio[f].voice.length} voice lines`, `${meta.audio[f].effects.length} effects`].join(", ")}`,
     ].filter(Boolean).join(" · ");
     if (problems.length) {
       failed.push({ name: f, error: problems.join(" | ") });
