@@ -3,7 +3,9 @@
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { envInt, sharedPool, type PyWorkerPool } from "./py-worker.ts";
 import type { OnScreenSegment, Shot } from "../reel-format";
 
 const TIMEOUT_MS = 5 * 60 * 1000;
@@ -54,19 +56,28 @@ export interface VideoText {
   duration?: number;
 }
 
-/** Reads the text shown on screen (timed, with placement and size) and the camera cuts. */
-export async function readOnScreenText(videoPath: string, projectRoot?: string, signal?: AbortSignal): Promise<VideoText> {
-  const script = path.join(projectRoot ?? process.cwd(), "scripts", "ocr_video.py");
+/**
+ * OCR workers kept running between videos (V2P_OCR_WORKERS, default 2: a 4-core laptop reads two videos at once
+ * well; each gets an equal share of the CPU threads, V2P_OCR_THREADS to override).
+ */
+async function ocrPool(projectRoot?: string): Promise<PyWorkerPool> {
+  const script = path.join(projectRoot ?? process.env.V2P_ROOT ?? process.cwd(), "scripts", "ocr_video.py");
   if (!fs.existsSync(script)) throw new Error(`Missing ${script}`);
   const py = await findPython();
-  const r = await run(py[0], [...py.slice(1), script, videoPath], TIMEOUT_MS, signal);
-  const line = r.stdout.trim().split(/\r?\n/).pop() ?? "";
-  let out: Partial<VideoText> & { error?: string };
-  try {
-    out = JSON.parse(line);
-  } catch {
-    throw new Error(r.code === null ? "On-screen text reading timed out." : `OCR failed: ${(r.stderr || line).trim().slice(-200)}`);
-  }
-  if (out.error) throw new Error(out.error);
+  const size = envInt("V2P_OCR_WORKERS", 2, 1, 8);
+  const threads = envInt("V2P_OCR_THREADS", Math.max(1, Math.floor(os.cpus().length / size)), 1, 64);
+  return sharedPool({
+    name: "On-screen text reading",
+    size,
+    timeoutMs: TIMEOUT_MS,
+    idleMs: 5 * 60 * 1000,
+    command: () => ({ cmd: py[0], args: [...py.slice(1), script, "--serve"], env: { V2P_OCR_THREADS: String(threads) } }),
+  });
+}
+
+/** Reads the text shown on screen (timed, with placement and size) and the camera cuts. */
+export async function readOnScreenText(videoPath: string, projectRoot?: string, signal?: AbortSignal): Promise<VideoText> {
+  const pool = await ocrPool(projectRoot);
+  const out = await pool.run<Partial<VideoText>>({ video: path.resolve(videoPath) }, signal);
   return { segments: out.segments ?? [], shots: out.shots ?? null, fontSheet: out.fontSheet ?? null, duration: out.duration };
 }

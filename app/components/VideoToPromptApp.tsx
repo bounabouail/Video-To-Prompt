@@ -107,9 +107,14 @@ const VIDEO_EXTENSIONS = [".mp4", ".mov", ".webm", ".avi", ".wmv", ".3gp", ".mkv
 const MAX_BYTES = 1.9 * 1024 * 1024 * 1024; // 1.9GB — Gemini free tier hard limit is 2GB
 // Per-minute limits are handled by waiting exactly as long as Gemini asks (app/lib/quota.ts),
 // so only a short gap between videos is needed.
-const PAUSE_BETWEEN_MS = 500;
-/** Videos processed at the same time. Free-tier per-minute limits make more than 2 counterproductive. */
-const PARALLEL = 2;
+const PAUSE_BETWEEN_MS = 300;
+/**
+ * Videos processed at the same time. Each video spends most of its time on other things than its single Gemini
+ * request (download, on-screen text, audio, account), so 3 at once keeps one free key under its per-minute limit;
+ * each extra key (its own limits) adds one more, up to 6. The server caps the CPU-heavy steps and Instagram
+ * requests on its side, so more videos at once never overload the computer or the account.
+ */
+const parallelFor = (keys: number) => Math.min(6, 2 + Math.max(1, keys));
 
 // ---------- helpers ----------
 
@@ -752,7 +757,7 @@ export function VideoToPromptApp() {
     };
 
     try {
-      await Promise.all(Array.from({ length: PARALLEL }, (_, w) => worker(w)));
+      await Promise.all(Array.from({ length: parallelFor(apiKeys.length) }, (_, w) => worker(w)));
     } finally {
       runningRef.current = false;
       abortRef.current = null;
@@ -868,9 +873,9 @@ export function VideoToPromptApp() {
     const queued = count("queued");
     let eta: number | null = null;
     if (avg !== null && running) {
-      // PARALLEL videos run at once, so the remaining work is shared between the workers.
+      // Several videos run at once, so the remaining work is shared between the workers.
       const runningLeft = runningItems.reduce((sum, it) => sum + (it.startedAt ? Math.max(0, avg - (now - it.startedAt)) : avg), 0);
-      eta = (runningLeft + queued * (avg + PAUSE_BETWEEN_MS)) / PARALLEL;
+      eta = (runningLeft + queued * (avg + PAUSE_BETWEEN_MS)) / parallelFor(apiKeys.length);
     }
     return {
       total: items.length,
@@ -883,7 +888,7 @@ export function VideoToPromptApp() {
       avg,
       eta,
     };
-  }, [items, now, running]);
+  }, [items, now, running, apiKeys.length]);
 
   const doneItems = useMemo(() => items.filter((it) => it.status === "done" && it.prompt), [items]);
   const allText = useMemo(

@@ -5,6 +5,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { siteLimiter } from "./limit.ts";
 
 export interface InstagramProfile {
   username: string;
@@ -85,7 +86,10 @@ async function lookupOnce(key: string, projectRoot?: string): Promise<InstagramP
   {
     const py = await findPython();
     const cookies = cookiesFile(projectRoot);
-    const r = await run(py[0], [...py.slice(1), scriptPath(projectRoot), key, ...(cookies ? ["--cookies", cookies] : [])], TIMEOUT_MS);
+    // Shares the Instagram limit with reel downloads, so many videos at once don't flood Instagram.
+    const r = await siteLimiter("instagram").run(() =>
+      run(py[0], [...py.slice(1), scriptPath(projectRoot), key, ...(cookies ? ["--cookies", cookies] : [])], TIMEOUT_MS),
+    );
     const line = r.stdout.trim().split(/\r?\n/).pop() ?? "";
     let out: Record<string, unknown>;
     try {

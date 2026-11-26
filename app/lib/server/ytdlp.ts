@@ -7,6 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Platform, ReelInfo } from "../reel-format";
+import { siteLimiter, siteOf } from "./limit.ts";
 
 const TIMEOUT_MS = 3 * 60 * 1000;
 
@@ -193,9 +194,9 @@ export async function fetchReelInfo(url: string, signal?: AbortSignal): Promise<
   if (!isAllowedReelUrl(url)) throw new Error(`Not a TikTok or Instagram link: ${url}`);
   const cmd = await findYtDlp();
   const login = loginArgs(url);
-  const r = await runWithNetworkRetry(cmd, [...login.args, "-J", "--skip-download", "--no-playlist", "--no-progress", "--", url], signal).finally(
-    login.cleanup,
-  );
+  const r = await siteLimiter(siteOf(url))
+    .run(() => runWithNetworkRetry(cmd, [...login.args, "-J", "--skip-download", "--no-playlist", "--no-progress", "--", url], signal))
+    .finally(login.cleanup);
   if (r.code !== 0) throw new Error(friendlyYtDlpError(r.stderr, url));
   return toReelInfo(JSON.parse(r.stdout), url);
 }
@@ -223,7 +224,9 @@ export async function downloadReel(
     "--print", "after_move:filepath",
     "--", url,
   ];
-  const r = await runWithNetworkRetry(cmd, args, signal).finally(login.cleanup);
+  const r = await siteLimiter(siteOf(url))
+    .run(() => runWithNetworkRetry(cmd, args, signal))
+    .finally(login.cleanup);
   if (signal?.aborted) throw new DOMException("Stopped", "AbortError");
   if (r.code !== 0) throw new Error(friendlyYtDlpError(r.stderr, url));
   const filePath = r.stdout.trim().split(/\r?\n/).filter(Boolean).pop();

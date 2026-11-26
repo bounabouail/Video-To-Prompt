@@ -63,9 +63,12 @@ const defined = <T extends object>(o: T): Partial<T> =>
 interface Progress {
   done: number;
   total: number;
-  title: string;
-  step: string;
+  /** Prompts being updated right now: what each is doing. */
+  active: Record<string, { title: string; step: string }>;
 }
+
+/** Prompts updated at the same time (the server limits Instagram and the CPU-heavy steps on its side). */
+const HISTORY_PARALLEL = 4;
 
 /**
  * Brings one history entry up to what the tool reads today: fresh reel numbers (views, likes, comments,
@@ -123,30 +126,35 @@ async function updateEntry(
     if (!file) {
       notes.push("no video to read on-screen text, cuts and audio from (import its folder with the video, or it needs a link)");
     } else {
-      if (needText) {
-        onStep("on-screen text, look and cuts");
-        try {
-          const r = await readOnScreen(file, opts.keys, signal);
-          // Only the cuts were missing: keep the text already read (with its described look).
-          const textMissing = miss.includes("text") || miss.includes("font");
-          const restyled = r.segments.every((s) => (s.blocks ?? []).every((b) => b.style));
-          if (textMissing && (restyled || miss.includes("text"))) patch.onScreen = r.segments;
-          else if (textMissing) notes.push("text look: not described (add a Gemini key in Settings)");
-          if (r.shots) patch.shots = r.shots;
-        } catch (err) {
-          if (signal.aborted) throw err;
-          notes.push(`on-screen text: ${(err as Error).message}`);
-        }
-      }
-      if (needAudio) {
-        onStep("sounds and voice");
-        try {
-          patch.audio = await readAudio(file, signal);
-        } catch (err) {
-          if (signal.aborted) throw err;
-          notes.push(`audio: ${(err as Error).message}`);
-        }
-      }
+      const video = file;
+      onStep([needText && "on-screen text and cuts", needAudio && "audio"].filter(Boolean).join(" + "));
+      // Text/cuts and audio are read at the same time (separate workers on the server).
+      await Promise.all([
+        needText &&
+          (async () => {
+            try {
+              const r = await readOnScreen(video, opts.keys, signal);
+              // Only the cuts were missing: keep the text already read (with its described look).
+              const textMissing = miss.includes("text") || miss.includes("font");
+              const restyled = r.segments.every((s) => (s.blocks ?? []).every((b) => b.style));
+              if (textMissing && (restyled || miss.includes("text"))) patch.onScreen = r.segments;
+              else if (textMissing) notes.push("text look: not described (add a Gemini key in Settings)");
+              if (r.shots) patch.shots = r.shots;
+            } catch (err) {
+              if (signal.aborted) throw err;
+              notes.push(`on-screen text: ${(err as Error).message}`);
+            }
+          })(),
+        needAudio &&
+          (async () => {
+            try {
+              patch.audio = await readAudio(video, signal);
+            } catch (err) {
+              if (signal.aborted) throw err;
+              notes.push(`audio: ${(err as Error).message}`);
+            }
+          })(),
+      ]);
     }
   }
   return { patch, notes };
@@ -184,27 +192,41 @@ export function HistoryPanel({ apiKeys, toast }: { apiKeys: string[]; toast: (te
       const controller = new AbortController();
       abortRef.current = controller;
       let ok = 0;
-      try {
-        for (const [i, e] of list.entries()) {
-          if (controller.signal.aborted) break;
-          setProgress({ done: i, total: list.length, title: e.info?.account ? `@${e.info.account}` : e.title, step: "starting" });
+      let finished = 0;
+      let next = 0;
+      const setStep = (id: string, title: string, step: string | null) =>
+        setProgress((p) => {
+          const active = { ...(p?.active ?? {}) };
+          if (step === null) delete active[id];
+          else active[id] = { title, step };
+          return { done: finished, total: list.length, active };
+        });
+      // Several prompts at once: the server spaces out Instagram requests and caps the CPU-heavy steps itself,
+      // so the network waits of one prompt overlap with the text/audio reading of another.
+      const worker = async () => {
+        while (!controller.signal.aborted && next < list.length) {
+          const e = list[next++];
+          const title = e.info?.account ? `@${e.info.account}` : e.title;
+          setStep(e.id, title, "starting");
           try {
             const { patch, notes } = await updateEntry(historyStore.get(e.id) ?? e, {
               keys: apiKeys,
               signal: controller.signal,
               refreshNumbers,
-              onStep: (step) => setProgress((p) => (p ? { ...p, step } : p)),
+              onStep: (step) => setStep(e.id, title, step),
             });
             historyStore.patch(e.id, patch);
             setProblems((all) => ({ ...all, [e.id]: notes }));
             if (!notes.length) ok++;
           } catch (err) {
-            if (controller.signal.aborted) break;
-            setProblems((all) => ({ ...all, [e.id]: [(err as Error).message] }));
+            if (!controller.signal.aborted) setProblems((all) => ({ ...all, [e.id]: [(err as Error).message] }));
           }
-          // Be gentle with Instagram between reels.
-          if (i < list.length - 1 && e.link) await new Promise((r) => setTimeout(r, 1500));
+          finished++;
+          setStep(e.id, title, null);
         }
+      };
+      try {
+        await Promise.all(Array.from({ length: Math.min(HISTORY_PARALLEL, list.length) }, worker));
       } finally {
         abortRef.current = null;
         setProgress(null);
@@ -299,12 +321,19 @@ export function HistoryPanel({ apiKeys, toast }: { apiKeys: string[]; toast: (te
             <div className="flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-2">
                 <Loader2 size={14} className="animate-spin text-[var(--accent)]" />
-                Updating {progress.done + 1} of {progress.total} · {progress.title}: {progress.step}
+                Updated {progress.done} of {progress.total} · {Object.keys(progress.active).length} at once
               </span>
               <button type="button" className={btnGhost} onClick={() => abortRef.current?.abort()}>
                 <Square size={12} /> Stop
               </button>
             </div>
+            <ul className="mt-2 space-y-0.5 text-xs text-[var(--muted-foreground)]">
+              {Object.entries(progress.active).map(([id, a]) => (
+                <li key={id} className="truncate">
+                  {a.title}: {a.step}
+                </li>
+              ))}
+            </ul>
             <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-white/10">
               <div className="h-full bg-[var(--accent)] transition-all" style={{ width: `${(100 * progress.done) / progress.total}%` }} />
             </div>

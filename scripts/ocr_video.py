@@ -136,28 +136,39 @@ def font_sheet(images):
     return base64.b64encode(buf.tobytes()).decode("ascii") if ok else None
 
 
-def main() -> int:
-    args = sys.argv[1:]
-    fps = 1.0  # 1 frame/s reads the same captions as 2 frames/s in half the time (captions last > 1s)
-    if "--fps" in args:
-        i = args.index("--fps")
-        fps = float(args[i + 1])
-        del args[i : i + 2]
-    shots_on = "--no-shots" not in args
-    args = [a for a in args if a != "--no-shots"]
-    if len(args) != 1 or not os.path.isfile(args[0]):
-        return fail("usage: ocr_video.py <video> [--fps 1] [--no-shots]", 2)
-    video = args[0]
-    try:
-        import cv2
-        from rapidocr import RapidOCR
-    except ImportError:
-        return fail("RapidOCR is not installed. Install it with:  python -m pip install -U rapidocr onnxruntime", 3)
-    if not shutil.which("ffmpeg"):
-        return fail("ffmpeg is not installed (needed to read video frames).", 3)
+class Fail(Exception):
+    pass
 
+
+_engine = None
+
+
+def get_engine():
+    """The OCR engine, created once per process (a --serve worker keeps it for every video)."""
+    global _engine
+    if _engine is None:
+        from rapidocr import RapidOCR
+
+        threads = int(os.environ.get("V2P_OCR_THREADS", "0") or 0)
+        params = {"Global.log_level": "error"}
+        if threads > 0:
+            params["EngineConfig.onnxruntime.intra_op_num_threads"] = threads
+        _engine = RapidOCR(params=params)
+    return _engine
+
+
+def read_video(video: str, fps: float = 1.0, shots_on: bool = True) -> dict:
+    """On-screen text (timed, with placement/size), camera cuts and the font sheet for one video."""
+    import cv2
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not os.path.isfile(video):
+        raise Fail(f"video not found: {video}")
     t0 = time.time()
     tmp = tempfile.mkdtemp(prefix="v2p-ocr-")
+    # Cuts are found from the full video at the same time as the text is read (PySceneDetect decodes on its own).
+    side = ThreadPoolExecutor(max_workers=1)
+    shots_future = side.submit(detect_shots, video, 0.0) if shots_on else None
     try:
         r = subprocess.run(
             ["ffmpeg", "-v", "error", "-y", "-i", video, "-vf", f"fps={fps},scale={FRAME_W}:-2", os.path.join(tmp, "f%05d.jpg")],
@@ -165,9 +176,9 @@ def main() -> int:
         )
         frames = sorted(f for f in os.listdir(tmp) if f.endswith(".jpg"))
         if r.returncode != 0 or not frames:
-            return fail(f"ffmpeg couldn't read frames: {r.stderr.strip()[-200:]}")
+            raise Fail(f"ffmpeg couldn't read frames: {r.stderr.strip()[-200:]}")
 
-        engine = RapidOCR()
+        engine = get_engine()
         prev_small = None
         prev = ("", [], None)
         per_frame = []  # (text, blocks, img)
@@ -228,8 +239,10 @@ def main() -> int:
             duration = float(p.stdout.strip())
         except Exception:
             pass
-        shots = detect_shots(video, duration) if shots_on else None
-        print(json.dumps({
+        shots = shots_future.result() if shots_future else None
+        if shots == [{"start": 0.0, "end": 0.0}] or shots == []:
+            shots = [{"start": 0.0, "end": round(duration, 2)}]
+        return {
             "segments": result,
             "shots": shots,
             "duration": round(duration, 2),
@@ -237,10 +250,69 @@ def main() -> int:
             "frameSize": frame_size,
             "frames": len(frames),
             "seconds": round(time.time() - t0, 1),
-        }, ensure_ascii=False))
-        return 0
+        }
     finally:
+        side.shutdown(wait=False)
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def serve() -> int:
+    """Worker mode: one JSON request per stdin line {"id", "video", "fps"?, "shots"?}; one JSON answer per line
+    {"id", "result"} or {"id", "error"}. Keeps the OCR engine loaded between videos (app/lib/server/py-worker.ts)."""
+    real_stdout = sys.stdout
+    sys.stdout = sys.stderr  # library chatter must not mix with the answers
+    try:
+        get_engine()
+    except Exception as e:  # noqa: BLE001
+        real_stdout.write(json.dumps({"fatal": f"RapidOCR couldn't start: {e}"}) + "\n")
+        real_stdout.flush()
+        return 3
+    real_stdout.write(json.dumps({"ready": True}) + "\n")
+    real_stdout.flush()
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except ValueError:
+            continue
+        try:
+            res = {"id": req.get("id"), "result": read_video(req["video"], float(req.get("fps") or 1.0), req.get("shots", True) is not False)}
+        except Fail as e:
+            res = {"id": req.get("id"), "error": str(e)}
+        except Exception as e:  # noqa: BLE001
+            res = {"id": req.get("id"), "error": f"{type(e).__name__}: {e}"}
+        real_stdout.write(json.dumps(res, ensure_ascii=False) + "\n")
+        real_stdout.flush()
+    return 0
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    try:
+        import cv2  # noqa: F401
+        import rapidocr  # noqa: F401
+    except ImportError:
+        return fail("RapidOCR is not installed. Install it with:  python -m pip install -U rapidocr onnxruntime", 3)
+    if not shutil.which("ffmpeg"):
+        return fail("ffmpeg is not installed (needed to read video frames).", 3)
+    if "--serve" in args:
+        return serve()
+    fps = 1.0  # 1 frame/s reads the same captions as 2 frames/s in half the time (captions last > 1s)
+    if "--fps" in args:
+        i = args.index("--fps")
+        fps = float(args[i + 1])
+        del args[i : i + 2]
+    shots_on = "--no-shots" not in args
+    args = [a for a in args if a != "--no-shots"]
+    if len(args) != 1 or not os.path.isfile(args[0]):
+        return fail("usage: ocr_video.py <video> [--fps 1] [--no-shots] | --serve", 2)
+    try:
+        print(json.dumps(read_video(args[0], fps, shots_on), ensure_ascii=False))
+        return 0
+    except Fail as e:
+        return fail(str(e))
 
 
 if __name__ == "__main__":

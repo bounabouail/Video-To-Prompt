@@ -27,6 +27,7 @@ import { fetchInstagramProfile } from "../app/lib/server/instagram-profile.ts";
 import { readOnScreenText } from "../app/lib/server/ocr.ts";
 import { TEXT_STYLE_INSTRUCTION, TEXT_STYLE_MODELS, applyTextStyles, fillMissingStyles, parseTextStyles } from "../app/lib/text-style.ts";
 import { analyzeAudio } from "../app/lib/server/audio.ts";
+import { closeAllPools } from "../app/lib/server/py-worker.ts";
 
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 process.env.V2P_ROOT ??= PROJECT_ROOT; // where ytdlp.ts finds the views plugin and instagram-cookies.txt
@@ -49,7 +50,7 @@ const INLINE_MAX_BYTES = 18 * 1024 * 1024;
 const SAMPLING_FPS = 2;
 // Short pause between videos per worker: per-minute limits are now handled by waiting exactly as long as
 // Gemini asks (see app/lib/quota.ts), so a long fixed pause only wasted time.
-const PAUSE_BETWEEN_MS = 1000;
+const PAUSE_BETWEEN_MS = 300;
 const ALL_FILE = "ALL_PROMPTS.txt";
 const CSV_FILE = "reels.csv";
 const ANALYSIS_FILE = "COMMENTS_VS_TEXT.md";
@@ -72,7 +73,9 @@ const enrich = flag("--enrich");
 const autoSwitch = !flag("--no-switch"); // on by default: continue with the next free model when one runs out
 const ocrOn = !flag("--no-ocr"); // on by default: read on-screen text locally (RapidOCR), alongside Gemini
 const audioOn = !flag("--no-audio"); // on by default: voice, music, sound effects (PANNs + faster-whisper), alongside Gemini
-const PARALLEL = Math.max(1, Math.min(4, Number(take("--parallel") ?? 2) || 2)); // videos processed at once
+// Videos processed at once (1-8). Each spends most of its time waiting on downloads / Gemini / Instagram; the
+// CPU-heavy steps are capped by the OCR and audio worker pools and Instagram by the site limiter, so 3 is safe.
+const PARALLEL = Math.max(1, Math.min(8, Number(take("--parallel") ?? 3) || 3));
 const [input, outArg] = args;
 if (!input) {
   console.error(
@@ -432,7 +435,9 @@ async function runEnrich() {
   meta.flags ??= {};
   const failed = [];
   let done = 0;
-  for (const [i, f] of txts.entries()) {
+  // Several reels at once: Instagram requests are spaced out by the shared limiter (app/lib/server/limit.ts),
+  // and the OCR / audio workers cap the CPU work.
+  await forEachParallel(txts, async (f, i) => {
     const tag = `[${i + 1}/${txts.length}] ${f}`;
     const base = f.replace(/\.txt$/, "");
     const text = fs.readFileSync(path.join(outDir, f), "utf8");
@@ -441,7 +446,7 @@ async function runEnrich() {
     if (!m) {
       failed.push({ name: f, error: "can't tell which reel this is from the file name" });
       console.log(`${tag}  ✗ can't tell which reel this is from the file name`);
-      continue;
+      return;
     }
     const url = `https://www.instagram.com/reel/${m[2]}/`;
     const prev = meta.info[f];
@@ -457,10 +462,49 @@ async function runEnrich() {
       fs.writeFileSync(path.join(outDir, f), formatPromptFile(promptFromFile(text), meta.info[f], meta.ocr?.[f], meta.audio?.[f], meta.shots?.[f]), "utf8");
       console.log(`${tag}  — already has details (re-exported)`);
       done++;
-      continue;
+      return;
     }
     let info = prev ?? { url, platform: "instagram", account: m[1] };
     const problems = [];
+
+    // On-screen text/cuts and audio read the local video: they don't need the reel details, so they start now
+    // and run while the details are fetched (and alongside each other, in separate workers).
+    const localWork = Promise.all([
+      (async () => {
+        // 3) On-screen text (placement, size, font) and camera cuts from the local copy of the video.
+        if (ocrOn && !flags.textStyle) {
+          const local = path.join(videoDir, `${base}.mp4`);
+          if (fs.existsSync(local)) {
+            const vt = await ocrFor(local, f);
+            if (vt) {
+              (meta.ocr ??= {})[f] = vt.segments;
+              if (vt.shots) (meta.shots ??= {})[f] = vt.shots;
+              flags.ocr = true;
+              // Done when the fonts were described (or there's no text to describe).
+              flags.textStyle = vt.segments.every((s) => (s.blocks ?? []).every((b) => b.style));
+              if (!flags.textStyle) problems.push("fonts: not described this time (Gemini limit?), re-run to add them");
+            }
+          } else {
+            flags.ocr = flags.textStyle = true; // no local video to read
+          }
+        }
+      })(),
+      (async () => {
+        // 4) Voice, music and sound effects from the local copy of the video (PANNs + faster-whisper + librosa).
+        if (audioOn && !flags.audio) {
+          const local = path.join(videoDir, `${base}.mp4`);
+          if (fs.existsSync(local)) {
+            const a = await audioFor(local, f);
+            if (a) {
+              (meta.audio ??= {})[f] = a;
+              flags.audio = true;
+            }
+          } else {
+            flags.audio = true; // no local video to listen to
+          }
+        }
+      })(),
+    ]);
 
     // 1) Reel details (likes, comments, caption...) with yt-dlp.
     if (!flags.reel) {
@@ -499,37 +543,7 @@ async function runEnrich() {
       flags.reel = true;
     }
 
-    // 3) On-screen text (placement, size, font) and camera cuts from the local copy of the video.
-    if (ocrOn && !flags.textStyle) {
-      const local = path.join(videoDir, `${base}.mp4`);
-      if (fs.existsSync(local)) {
-        const vt = await ocrFor(local, f);
-        if (vt) {
-          (meta.ocr ??= {})[f] = vt.segments;
-          if (vt.shots) (meta.shots ??= {})[f] = vt.shots;
-          flags.ocr = true;
-          // Done when the fonts were described (or there's no text to describe).
-          flags.textStyle = vt.segments.every((s) => (s.blocks ?? []).every((b) => b.style));
-          if (!flags.textStyle) problems.push("fonts: not described this time (Gemini limit?), re-run to add them");
-        }
-      } else {
-        flags.ocr = flags.textStyle = true; // no local video to read
-      }
-    }
-
-    // 4) Voice, music and sound effects from the local copy of the video (PANNs + faster-whisper + librosa).
-    if (audioOn && !flags.audio) {
-      const local = path.join(videoDir, `${base}.mp4`);
-      if (fs.existsSync(local)) {
-        const a = await audioFor(local, f);
-        if (a) {
-          (meta.audio ??= {})[f] = a;
-          flags.audio = true;
-        }
-      } else {
-        flags.audio = true; // no local video to listen to
-      }
-    }
+    await localWork; // on-screen text and audio, started at the beginning
 
     fs.writeFileSync(path.join(outDir, f), formatPromptFile(promptFromFile(text), info, meta.ocr?.[f], meta.audio?.[f], meta.shots?.[f]), "utf8");
     meta.info[f] = info;
@@ -551,17 +565,18 @@ async function runEnrich() {
       done++;
       console.log(`${tag}  ✓ @${info.account} · ${summary}`);
     }
-    if (i < txts.length - 1) await sleep(2000); // be gentle with Instagram
-  }
+  });
   writeCombined(outDir, meta);
   return { done, total: txts.length, failed, outDir };
 }
 
 // ---------- main ----------
 
+const t0 = Date.now();
 const result = enrich ? await runEnrich() : linksMode ? await runLinks() : await runFolder();
+closeAllPools(); // the OCR / audio workers would otherwise keep the script running
 const csv = fs.existsSync(path.join(result.outDir, CSV_FILE)) ? ` and ${path.join(result.outDir, CSV_FILE)}` : "";
-console.log(`\nDone: ${result.done}/${result.total}. Combined file: ${path.join(result.outDir, ALL_FILE)}${csv}`);
+console.log(`\nDone: ${result.done}/${result.total} in ${Math.round((Date.now() - t0) / 1000)}s. Combined file: ${path.join(result.outDir, ALL_FILE)}${csv}`);
 if (result.failed.length) {
   console.log(`Failed (${result.failed.length}) — run the same command again to retry just these:`);
   for (const f of result.failed) console.log(`  - ${f.name}: ${f.error}`);

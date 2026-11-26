@@ -133,9 +133,23 @@ PANNs and Whisper models. Runs alongside Gemini (about 7-20 s per reel); turn of
 
 ## Speed
 
-- 2 videos are processed at once (script: `--parallel N`, up to 4).
-- Account stats, on-screen text, cuts and audio run alongside Gemini instead of before it.
-- Per-minute limits wait exactly as long as Gemini asks; overloaded models are left after 2 tries.
+Everything that can run at the same time does, and each kind of work is capped at what this computer and the
+platforms handle:
+
+| Work | How it runs |
+|---|---|
+| Videos in the app | 3 at once with one API key, +1 per extra key (up to 6) |
+| History updates | 4 prompts at once |
+| Batch script | 3 at once (`--parallel N`, 1-8); `--enrich` too |
+| On-screen text + cuts | 2 background workers that keep RapidOCR loaded (`V2P_OCR_WORKERS`) |
+| Audio | 1 background worker that keeps PANNs + Whisper loaded, about 1 GB (`V2P_AUDIO_WORKERS`) |
+| Instagram requests | at most 2 at once, 1.5 s apart (`V2P_INSTAGRAM_PARALLEL`, `V2P_INSTAGRAM_GAP_MS`) |
+| TikTok requests | at most 4 at once |
+
+- Within one video, the download, account stats, on-screen text, cuts, audio and Gemini overlap.
+- The workers start on first use and stop after 5 idle minutes to give the memory back.
+- Per-minute Gemini limits wait exactly as long as Gemini asks; overloaded models are left after 2 tries.
+- Measured on a 4-core laptop: 6 reels' on-screen text, cuts and audio in 169 s instead of 413 s (2.4×), same results.
 
 ## Limits, backup keys and auto-switch
 

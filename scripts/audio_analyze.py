@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import warnings
 from pathlib import Path
@@ -71,22 +72,58 @@ def whisper_model_name():
     return os.environ.get("V2P_WHISPER_MODEL", "small")
 
 
-def main():
-    if len(sys.argv) != 2 or not os.path.isfile(sys.argv[1]):
-        return fail("usage: audio_analyze.py <video>", 2)
-    video = sys.argv[1]
-    try:
-        import numpy as np
-        import librosa
-        from faster_whisper import WhisperModel
-        from panns_inference import SoundEventDetection, labels
-    except ImportError as e:
-        return fail(f"Audio tools are missing ({e.name}). Run scripts\\setup-audio.cmd once.", 3)
-    if not shutil.which("ffmpeg"):
-        return fail("ffmpeg is not installed (needed to read the audio).", 3)
-    if not (PANNS_DIR / "Cnn14_DecisionLevelMax.pth").exists():
-        return fail("The PANNs model is missing. Run scripts\\setup-audio.cmd once.", 3)
+class Fail(Exception):
+    pass
 
+
+# Models are loaded once per process: a --serve worker keeps them for every video (saves ~10 s each).
+_models = {}
+_lock = threading.Lock()
+
+
+def get_sed():
+    with _lock:
+        if "sed" not in _models:
+            from panns_inference import SoundEventDetection
+
+            with contextlib.redirect_stdout(sys.stderr):  # its loader prints to stdout
+                _models["sed"] = SoundEventDetection(checkpoint_path=str(PANNS_DIR / "Cnn14_DecisionLevelMax.pth"), device="cpu")
+        return _models["sed"]
+
+
+def get_whisper():
+    with _whisper_lock:
+        if "whisper" not in _models:
+            from faster_whisper import WhisperModel
+
+            _models["whisper"] = WhisperModel(whisper_model_name(), device="cpu", compute_type="int8")
+        return _models["whisper"]
+
+
+_whisper_lock = threading.Lock()
+
+
+def check_tools():
+    try:
+        import numpy  # noqa: F401
+        import librosa  # noqa: F401
+        import faster_whisper  # noqa: F401
+        import panns_inference  # noqa: F401
+    except ImportError as e:
+        raise Fail(f"Audio tools are missing ({e.name}). Run scripts\\setup-audio.cmd once.")
+    if not shutil.which("ffmpeg"):
+        raise Fail("ffmpeg is not installed (needed to read the audio).")
+    if not (PANNS_DIR / "Cnn14_DecisionLevelMax.pth").exists():
+        raise Fail("The PANNs model is missing. Run scripts\\setup-audio.cmd once.")
+
+
+def analyze(video: str) -> dict:
+    import numpy as np
+    import librosa
+    from panns_inference import labels
+
+    if not os.path.isfile(video):
+        raise Fail(f"video not found: {video}")
     t0 = time.time()
     tmp = tempfile.mkdtemp(prefix="v2p-audio-")
     try:
@@ -94,24 +131,22 @@ def main():
         r = subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", video, "-vn", "-ac", "1", "-ar", str(SR), wav], capture_output=True, text=True)
         if r.returncode != 0 or not os.path.exists(wav):
             if "does not contain any stream" in r.stderr or "Output file is empty" in r.stderr or "matches no streams" in r.stderr:
-                print(json.dumps({"duration": 0, "noAudio": True, "voice": [], "lyrics": [], "music": None, "effects": [], "seconds": 0}))
-                return 0
-            return fail(f"ffmpeg couldn't read the audio: {r.stderr.strip()[-200:]}")
+                return {"duration": 0, "noAudio": True, "voice": [], "lyrics": [], "music": None, "effects": [], "seconds": 0}
+            raise Fail(f"ffmpeg couldn't read the audio: {r.stderr.strip()[-200:]}")
         audio, _ = librosa.load(wav, sr=SR, mono=True)
         duration = len(audio) / SR
         if duration < 0.3 or float(np.sqrt(np.mean(audio**2))) < 1e-4:
-            print(json.dumps({"duration": round(duration, 2), "noAudio": True, "voice": [], "lyrics": [], "music": None, "effects": [], "seconds": round(time.time() - t0, 1)}))
-            return 0
+            return {"duration": round(duration, 2), "noAudio": True, "voice": [], "lyrics": [], "music": None, "effects": [], "seconds": round(time.time() - t0, 1)}
 
-        # Load Whisper in the background while PANNs works (both release the GIL), to save ~8 s per video.
+        # Load Whisper in the background while PANNs works (both release the GIL); a worker already has it.
         from concurrent.futures import ThreadPoolExecutor
 
         pool = ThreadPoolExecutor(max_workers=1)
-        whisper_future = pool.submit(lambda: WhisperModel(whisper_model_name(), device="cpu", compute_type="int8"))
+        whisper_future = pool.submit(get_whisper)
 
         # 1) Sound events over time (PANNs). Its loader prints to stdout, so keep that off our JSON.
+        sed = get_sed()
         with contextlib.redirect_stdout(sys.stderr):
-            sed = SoundEventDetection(checkpoint_path=str(PANNS_DIR / "Cnn14_DecisionLevelMax.pth"), device="cpu")
             framewise = sed.inference(audio[None, :])[0]  # (frames, 527), ~100 frames/s
         n_bins = max(1, int(np.ceil(duration / BIN)))
         per_bin = len(framewise) / n_bins
@@ -190,11 +225,57 @@ def main():
             "effects": effects,
             "seconds": round(time.time() - t0, 1),
         }
-        print(json.dumps(out, ensure_ascii=False))
         pool.shutdown(wait=False)
-        return 0
+        return out
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def serve() -> int:
+    """Worker mode: one JSON request per stdin line {"id", "video"}; one JSON answer per line {"id", "result"} or
+    {"id", "error"}. Loads the models once and keeps them (app/lib/server/py-worker.ts)."""
+    real_stdout = sys.stdout
+    sys.stdout = sys.stderr  # library chatter must not mix with the answers
+    try:
+        check_tools()
+        get_sed()
+        threading.Thread(target=get_whisper, daemon=True).start()  # ready by the time speech is found
+    except Exception as e:  # noqa: BLE001
+        real_stdout.write(json.dumps({"fatal": str(e)}) + "\n")
+        real_stdout.flush()
+        return 3
+    real_stdout.write(json.dumps({"ready": True}) + "\n")
+    real_stdout.flush()
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except ValueError:
+            continue
+        try:
+            res = {"id": req.get("id"), "result": analyze(req["video"])}
+        except Fail as e:
+            res = {"id": req.get("id"), "error": str(e)}
+        except Exception as e:  # noqa: BLE001
+            res = {"id": req.get("id"), "error": f"{type(e).__name__}: {e}"}
+        real_stdout.write(json.dumps(res, ensure_ascii=False) + "\n")
+        real_stdout.flush()
+    return 0
+
+
+def main():
+    if "--serve" in sys.argv[1:]:
+        return serve()
+    if len(sys.argv) != 2 or not os.path.isfile(sys.argv[1]):
+        return fail("usage: audio_analyze.py <video> | --serve", 2)
+    try:
+        check_tools()
+        print(json.dumps(analyze(sys.argv[1]), ensure_ascii=False))
+        return 0
+    except Fail as e:
+        return fail(str(e), 3)
 
 
 if __name__ == "__main__":
