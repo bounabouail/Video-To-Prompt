@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   AlertTriangle,
   Bookmark,
@@ -51,7 +51,6 @@ function GithubIcon({ size = 18 }: { size?: number }) {
 }
 import {
   STEPS_BY_PATH,
-  describeTextStyles,
   generatePromptFromVideo,
   isAbortError,
   ModelKeyPool,
@@ -89,8 +88,10 @@ import {
   type Shot,
   type ReelInfo,
 } from "../lib/reel-format";
-import { applyTextStyles, fillMissingStyles } from "../lib/text-style";
+import { fetchAccountStats, fetchReel, muteVideo, readAudio, readOnScreen, safeFileName } from "../lib/local-api";
 import { deleteFiles, getValue, loadFile, requestPersistence, saveFile, setValue } from "../lib/persist";
+import { historyStore, linkKey, noHistory, type HistoryEntry } from "../lib/history";
+import { HistoryPanel } from "./HistoryPanel";
 import { ApiKeyDialog } from "./ApiKeyDialog";
 import { BrowserButtonDialog } from "./BrowserButtonDialog";
 
@@ -306,117 +307,16 @@ function stepsFor(item: QueueItem): UiStep[] {
   return ["fetching", ...STEPS_BY_PATH[item.path]];
 }
 
-/** Followers / latest post / total posts for an Instagram account, via the local /api/profile route. */
-async function fetchAccountStats(
-  username: string,
-  signal: AbortSignal,
-): Promise<{ followers?: number; postsCount?: number; latestPostDate?: string }> {
-  const res = await fetch("/api/profile", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ username }),
-    signal,
-  });
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body.error || `Account lookup failed (HTTP ${res.status}).`);
-  return body;
-}
-
 const PLATFORM_LABEL = { tiktok: "TikTok", instagram: "Instagram", other: "Link" } as const;
 
 function linkLabel(url: string): string {
   return `${PLATFORM_LABEL[detectPlatform(url)]} · ${idFromUrl(url) ?? url.replace(/^https?:\/\/(www\.)?/, "")}`;
 }
 
-function safeFileName(s: string): string {
-  return s.replace(/[<>:"/\\|?*\x00-\x1f]+/g, "_").replace(/\s+/g, "_").slice(0, 120);
-}
-
 /** Name for the item's .txt download (and its title in ALL_PROMPTS.txt). */
 function itemBaseName(item: QueueItem): string {
   if (item.info) return safeFileName(`${item.info.account ?? item.info.platform}_${item.info.id ?? item.id.slice(0, 8)}`);
   return baseName(item.name);
-}
-
-function decodeReelInfo(header: string | null): ReelInfo | undefined {
-  if (!header) return undefined;
-  try {
-    const bytes = Uint8Array.from(atob(header), (c) => c.charCodeAt(0));
-    return JSON.parse(new TextDecoder().decode(bytes)) as ReelInfo;
-  } catch {
-    return undefined;
-  }
-}
-
-/** On-screen text (captions, hooks, CTAs) via the local /api/ocr route (RapidOCR, offline). */
-/** Voice, music and sound effects via the local /api/audio route (PANNs + faster-whisper + librosa, offline). */
-async function readAudio(file: File, signal: AbortSignal): Promise<AudioAnalysis> {
-  const res = await fetch("/api/audio", { method: "POST", body: file, signal });
-  const body = await res.json().catch(() => ({}));
-  if (res.status === 404 || res.status === 405) throw new Error("needs the app running on your computer");
-  if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
-  return body as AudioAnalysis;
-}
-
-/**
- * On-screen text (with placement and size) and camera cuts via the local /api/ocr route (RapidOCR +
- * PySceneDetect, offline), then the captions' font/color from a small Gemini image request (best effort).
- */
-async function readOnScreen(
-  file: File,
-  keys: string[],
-  signal: AbortSignal,
-): Promise<{ segments: OnScreenSegment[]; shots?: Shot[] }> {
-  const res = await fetch("/api/ocr", { method: "POST", body: file, signal });
-  const body = await res.json().catch(() => ({}));
-  if (res.status === 404 || res.status === 405) throw new Error("needs the app running on your computer (pnpm dev)");
-  if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
-  let segments: OnScreenSegment[] = body.segments ?? [];
-  if (body.fontSheet) {
-    try {
-      segments = fillMissingStyles(applyTextStyles(segments, await describeTextStyles(body.fontSheet, keys, signal)));
-    } catch (e) {
-      if (signal.aborted || isAbortError(e)) throw e; // otherwise keep the text without its font
-    }
-  }
-  return { segments, shots: body.shots ?? undefined };
-}
-
-/** Downloads a TikTok / Instagram reel through the app's local /api/reel route (yt-dlp). */
-async function fetchReel(url: string, signal: AbortSignal): Promise<{ file: File; info?: ReelInfo }> {
-  const res = await fetch("/api/reel", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ url }),
-    signal,
-  });
-  if (!res.ok) {
-    let msg = "";
-    try {
-      msg = (await res.json()).error ?? "";
-    } catch {
-      // not JSON
-    }
-    if (res.status === 404 || res.status === 405) {
-      msg = "Links only work when the app runs on your computer (pnpm dev). This copy of the app can't download reels.";
-    }
-    throw new Error(msg || `Download failed (HTTP ${res.status}).`);
-  }
-  const info = decodeReelInfo(res.headers.get("x-reel-info"));
-  const blob = await res.blob();
-  const name = `${safeFileName(`${info?.account ?? detectPlatform(url)}_${info?.id ?? idFromUrl(url) ?? "reel"}`)}.mp4`;
-  return { file: new File([blob], name, { type: "video/mp4" }), info };
-}
-
-/** The same video without audio (for Gemma), made by ffmpeg through the local /api/video-only route. */
-async function muteVideo(file: File, signal: AbortSignal): Promise<File> {
-  const res = await fetch("/api/video-only", { method: "POST", body: file, signal });
-  if (!res.ok) {
-    const msg = (await res.json().catch(() => ({}))).error ?? `HTTP ${res.status}`;
-    // status 404 → treated as "model not available here", so the fallback skips Gemma and moves on.
-    throw Object.assign(new Error(`picture-only copy unavailable (${msg}); this model is not supported here`), { status: 404 });
-  }
-  return new File([await res.blob()], file.name.replace(/(\.[^.]+)?$/, "_noaudio.mp4"), { type: "video/mp4" });
 }
 
 // ---------- component ----------
@@ -440,6 +340,8 @@ export function VideoToPromptApp() {
   const [now, setNow] = useState(() => Date.now());
   const [copiedAll, setCopiedAll] = useState(false);
   const [inputMode, setInputMode] = useState<"files" | "links">("links");
+  const [view, setView] = useState<"work" | "history">("work");
+  const historyEntries = useSyncExternalStore(historyStore.subscribe, historyStore.getAll, noHistory);
   const [linkText, setLinkText] = useState("");
   /** True once the saved session has been loaded (saving starts only after that). */
   const [sessionLoaded, setSessionLoaded] = useState(false);
@@ -551,6 +453,39 @@ export function VideoToPromptApp() {
     const t = setTimeout(() => void setValue("ui", { inputMode, linkText } satisfies SavedUi), 400);
     return () => clearTimeout(t);
   }, [inputMode, linkText, sessionLoaded]);
+
+  // Every finished video goes into the History (kept even after the queue is cleared), with its video.
+  const historySigRef = useRef(new Map<string, string>());
+  useEffect(() => {
+    void historyStore.load();
+  }, []);
+  useEffect(() => {
+    if (!sessionLoaded) return;
+    const list: (Partial<HistoryEntry> & { id: string })[] = [];
+    const files = new Map<string, File>();
+    for (const it of items) {
+      if (it.status !== "done" || !it.prompt) continue;
+      const sig = [it.finishedAt, it.prompt.length, !!it.onScreen, !!it.shots, !!it.audio, it.info?.followers, it.info?.views].join("|");
+      if (historySigRef.current.get(it.id) === sig) continue;
+      historySigRef.current.set(it.id, sig);
+      const id = it.link ? linkKey(it.link) : `item:${it.id}`;
+      list.push({
+        id,
+        title: itemBaseName(it),
+        link: it.link,
+        info: it.info,
+        prompt: it.prompt,
+        onScreen: it.onScreen,
+        shots: it.shots,
+        audio: it.audio,
+        model: it.model,
+        source: "app",
+        createdAt: it.finishedAt,
+      });
+      if (it.file && !historyStore.get(id)?.hasFile) files.set(id, it.file);
+    }
+    if (list.length) void historyStore.upsert(list, files);
+  }, [items, sessionLoaded]);
 
   // Live clock for elapsed times and retry countdowns.
   useEffect(() => {
@@ -1008,13 +943,31 @@ export function VideoToPromptApp() {
           <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-[#6366f1] to-[#8b5cf6] text-white">
             <span className="text-sm font-bold">V2P</span>
           </div>
-          <span className="font-semibold tracking-tight">Video to Prompt</span>
+          <span className="hidden font-semibold tracking-tight sm:inline">Video to Prompt</span>
           {sessionLoaded && items.length > 0 && (
             <span className="hidden items-center gap-1 text-xs text-[var(--muted-foreground)] sm:inline-flex" title="Your queue, results and videos are saved in this browser, so a reload or restart loses nothing.">
               <HardDriveDownload size={12} /> Saved on this computer
             </span>
           )}
         </div>
+        <nav className="flex rounded-xl border border-[var(--border)] bg-[var(--muted)]/50 p-0.5 text-sm" aria-label="Sections">
+          {(
+            [
+              ["work", "Workspace"],
+              ["history", `History${historyEntries.length ? ` (${historyEntries.length})` : ""}`],
+            ] as const
+          ).map(([v, label]) => (
+            <button
+              key={v}
+              type="button"
+              onClick={() => setView(v)}
+              aria-current={view === v ? "page" : undefined}
+              className={`rounded-lg px-3 py-1.5 transition ${view === v ? "bg-[var(--accent)] text-white" : "text-[var(--muted-foreground)] hover:text-[var(--foreground)]"}`}
+            >
+              {label}
+            </button>
+          ))}
+        </nav>
         <div className="flex items-center gap-1">
           <button
             type="button"
@@ -1044,7 +997,12 @@ export function VideoToPromptApp() {
         </div>
       </header>
 
-      <main className="mx-auto grid w-full max-w-6xl flex-1 gap-6 px-4 py-6 sm:px-6 lg:grid-cols-[minmax(0,23rem)_minmax(0,1fr)] lg:items-start">
+      {view === "history" && (
+        <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-6">
+          <HistoryPanel apiKeys={apiKeys} toast={toast} />
+        </main>
+      )}
+      <main className={`mx-auto w-full max-w-6xl flex-1 gap-6 px-4 py-6 sm:px-6 lg:grid-cols-[minmax(0,23rem)_minmax(0,1fr)] lg:items-start ${view === "work" ? "grid" : "hidden"}`}>
         {/* left: add + run controls — stays in view while the queue scrolls */}
         <aside className="space-y-4 lg:sticky lg:top-6">
           <div className="rounded-2xl border border-[var(--border)] bg-[var(--muted)]/50 p-3">

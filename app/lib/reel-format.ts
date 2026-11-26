@@ -537,7 +537,8 @@ export function formatAllPrompts(
 }
 
 /** Strip a details header (if any) and added on-screen text / audio from a saved .txt; returns the original prompt. */
-export function promptFromFile(text: string): string {
+export function promptFromFile(raw: string): string {
+  const text = raw.replace(/\r\n?/g, "\n"); // files saved on Windows may use CRLF
   const i = text.indexOf("\nPROMPT:\n");
   return stripOnScreen((i >= 0 ? text.slice(i + "\nPROMPT:\n".length) : text).trim());
 }

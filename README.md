@@ -171,6 +171,22 @@ Writes one `.txt` per video, `ALL_PROMPTS.txt` and `reels.csv`; re-running skips
 `--enrich` also adds on-screen text (with its look), cuts and audio when the original video sits next to the
 prompts folder, and writes `COMMENTS_VS_TEXT.md`.
 
+## History
+
+The **History** tab keeps every prompt this tool has made, on this computer, even after you clear the queue:
+
+- **Finished videos are added automatically** (with their video, so they can be re-read later).
+- **Import folder** adds prompts made with the batch script: pick the folder with the prompt `.txt` files and
+  `.reels.json` (or the video folder that contains it); videos next to the prompts are imported too.
+- Each prompt shows what it's **missing** compared with what the tool reads today (views, likes/comments,
+  followers, on-screen text and its look, cuts, audio). **Update missing** fills those in for every prompt:
+  numbers come from the link, the rest from the saved video (or it's downloaded again from the link). Tick
+  *Also refresh views, likes and comments* to bring the numbers up to date too.
+- **Download** all shown prompts as one `.txt` (`ALL_PROMPTS.txt`, with every detail), the reel stats as
+  `.csv`, the comments report, or one prompt's `.txt`. Search and filters choose what is shown.
+
+The History lives in the browser you use the app in (IndexedDB), like the queue.
+
 ## Always on (Windows, no window)
 
 `scripts/server.ps1` runs the production server hidden in the background, bound to this computer only

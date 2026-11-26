@@ -46,3 +46,6 @@ next-env.d.ts
 # your Instagram login for views (never commit)
 instagram-cookies.txt
 *cookies*.txt
+
+# Python caches
+__pycache__/
