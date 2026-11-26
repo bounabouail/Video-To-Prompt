@@ -536,6 +536,60 @@ export function formatAllPrompts(
     .join("\n\n");
 }
 
+/** ALL_PROMPTS.txt → its sections ("==================== title ====================" then that video's file). */
+export function splitAllPrompts(raw: string): { title: string; text: string }[] {
+  const text = raw.replace(/\r\n?/g, "\n");
+  const re = /^={5,} (.+?) ={5,}$/gm;
+  const marks = [...text.matchAll(re)];
+  return marks.map((m, i) => ({
+    title: m[1].trim(),
+    text: text.slice(m.index! + m[0].length, i + 1 < marks.length ? marks[i + 1].index : undefined).trim(),
+  }));
+}
+
+/**
+ * Reads the details block back from a saved .txt (the opposite of formatReelHeader): link, account, numbers,
+ * dates and description. Returns undefined when the file has no LINK line (a prompt made from a video file).
+ */
+export function parseReelHeader(raw: string): ReelInfo | undefined {
+  const text = raw.replace(/\r\n?/g, "\n");
+  const end = text.search(/\n(ON-SCREEN TEXT|AUDIO|SCENES|PROMPT):\n/);
+  const head = end >= 0 ? text.slice(0, end) : text;
+  const field = (name: string) => head.match(new RegExp(`^${name}: (.*)$`, "m"))?.[1].trim();
+  const url = field("LINK");
+  if (!url) return undefined;
+  const count = (name: string) => {
+    const v = field(name);
+    if (!v || v === "n/a") return undefined;
+    const n = Number(v.replace(/[,\s]/g, ""));
+    return Number.isFinite(n) ? n : undefined;
+  };
+  const date = (name: string) => (field(name)?.match(/^\d{4}-\d{2}-\d{2}$/) ? field(name) : undefined);
+  const account = field("ACCOUNT")?.match(/^@([^\s(]+)(?:\s+\((.*)\))?/);
+  const d = head.indexOf("\nDESCRIPTION:\n");
+  const description = d >= 0 ? head.slice(d + "\nDESCRIPTION:\n".length).trim() : undefined;
+  const lookup = field("ACCOUNT LOOKUP");
+  return {
+    url,
+    platform: detectPlatform(url),
+    id: idFromUrl(url),
+    account: account?.[1],
+    accountName: account?.[2],
+    followers: count("FOLLOWERS"),
+    postsCount: count("ACCOUNT TOTAL POSTS"),
+    latestPostDate: date("ACCOUNT LATEST POST"),
+    accountNote: lookup || undefined,
+    uploadDate: date("POSTED"),
+    duration: count("DURATION") ?? (field("DURATION")?.match(/^(\d+(?:\.\d+)?)s$/) ? Number(field("DURATION")!.slice(0, -1)) : undefined),
+    views: count("VIEWS"),
+    likes: count("LIKES"),
+    comments: count("COMMENTS"),
+    shares: count("SHARES"),
+    saves: count("SAVES"),
+    description: description && description !== "(none)" ? description : description === "(none)" ? "" : undefined,
+  };
+}
+
 /** Strip a details header (if any) and added on-screen text / audio from a saved .txt; returns the original prompt. */
 export function promptFromFile(raw: string): string {
   const text = raw.replace(/\r\n?/g, "\n"); // files saved on Windows may use CRLF

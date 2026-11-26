@@ -19,7 +19,7 @@ import {
   Users,
 } from "lucide-react";
 import {
-  entriesFromFolder,
+  entriesFromFiles,
   fileKey,
   historyStore,
   missingDetails,
@@ -163,6 +163,7 @@ export function HistoryPanel({ apiKeys, toast }: { apiKeys: string[]; toast: (te
   const [importing, setImporting] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const folderRef = useRef<HTMLInputElement | null>(null);
+  const filesRef = useRef<HTMLInputElement | null>(null);
 
   const withMissing = useMemo(() => entries.filter((e) => missingDetails(e).length), [entries]);
   const shown = useMemo(() => {
@@ -218,9 +219,9 @@ export function HistoryPanel({ apiKeys, toast }: { apiKeys: string[]; toast: (te
       if (!files?.length) return;
       setImporting(true);
       try {
-        const { entries: found, videos, skipped } = await entriesFromFolder(Array.from(files), promptFromFile);
+        const { entries: found, videos, skipped } = await entriesFromFiles(Array.from(files), promptFromFile);
         if (!found.length) {
-          toast(`No prompts found in that folder${skipped ? ` (${skipped} other .txt files skipped)` : ""}. Pick a folder with the prompt .txt files.`);
+          toast(`No prompts found${skipped ? ` (${skipped} other .txt files skipped)` : ""}. Pick prompt .txt files, ALL_PROMPTS.txt files, or a folder with them.`);
           return;
         }
         const added = await historyStore.upsert(found, videos, { fillOnly: true });
@@ -228,6 +229,7 @@ export function HistoryPanel({ apiKeys, toast }: { apiKeys: string[]; toast: (te
       } finally {
         setImporting(false);
         if (folderRef.current) folderRef.current.value = "";
+        if (filesRef.current) filesRef.current.value = "";
       }
     },
     [toast],
@@ -256,6 +258,21 @@ export function HistoryPanel({ apiKeys, toast }: { apiKeys: string[]; toast: (te
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
+            <label
+              className={`${btnGhost} cursor-pointer`}
+              title="Pick prompt .txt files or ALL_PROMPTS.txt files you downloaded (several at once), plus their .reels.json and videos if you have them"
+            >
+              {importing ? <Loader2 size={14} className="animate-spin" /> : <FileText size={14} />}
+              Import files
+              <input
+                ref={filesRef}
+                type="file"
+                multiple
+                accept=".txt,.json,video/*"
+                className="hidden"
+                onChange={(e) => void importFolder(e.target.files)}
+              />
+            </label>
             <label className={`${btnGhost} cursor-pointer`} title="Pick a folder made by the batch script (or the video folder with its prompts inside)">
               {importing ? <Loader2 size={14} className="animate-spin" /> : <FolderOpen size={14} />}
               Import folder
@@ -361,7 +378,7 @@ export function HistoryPanel({ apiKeys, toast }: { apiKeys: string[]; toast: (te
       {!entries.length && (
         <div className="rounded-2xl border border-dashed border-[var(--border)] p-8 text-center text-sm text-[var(--muted-foreground)]">
           <FileText size={28} className="mx-auto mb-2" />
-          No prompts yet. Finished videos appear here automatically; use <b>Import folder</b> to add prompts made with the batch script.
+          No prompts yet. Finished videos appear here automatically. To add older ones, use <b>Import files</b> on the ALL_PROMPTS.txt files you downloaded, or <b>Import folder</b> on a batch-script folder.
         </div>
       )}
 

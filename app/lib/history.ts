@@ -6,7 +6,7 @@
 // audio…). Videos are kept too (files store, key "h:<id>") so on-screen text, cuts and audio can be re-read.
 
 import { getValue, saveFile, setValue } from "./persist";
-import type { AudioAnalysis, OnScreenSegment, ReelInfo, Shot } from "./reel-format";
+import { idFromUrl, parseReelHeader, splitAllPrompts, type AudioAnalysis, type OnScreenSegment, type ReelInfo, type Shot } from "./reel-format";
 
 export interface HistoryEntry {
   id: string;
@@ -55,6 +55,20 @@ export function missingDetails(e: HistoryEntry): MissingDetail[] {
 }
 
 export const linkKey = (url: string) => `link:${url.trim().replace(/[?#].*$/, "").replace(/\/+$/, "").toLowerCase()}`;
+
+/** The same reel can be saved as /reel/ID, /reels/ID or /p/ID: match on the platform's id. */
+const reelId = (url?: string) => (url ? idFromUrl(url) : undefined);
+const sameReel = (a: { id: string; link?: string }, b: { id: string; link?: string }) =>
+  a.id === b.id || (!!reelId(a.link) && reelId(a.link) === reelId(b.link));
+
+const definedOnly = <T extends object>(o?: T): Partial<T> =>
+  Object.fromEntries(Object.entries(o ?? {}).filter(([, v]) => v !== undefined)) as Partial<T>;
+
+/** `over`'s known values on top of `base` (a missing value never erases a known one). */
+function mergeInfo(base?: ReelInfo, over?: ReelInfo): ReelInfo | undefined {
+  if (!base && !over) return undefined;
+  return { ...definedOnly(base), ...definedOnly(over) } as ReelInfo;
+}
 export const fileKey = (id: string) => `h:${id}`;
 
 /** The (empty) history seen while rendering on the server; one constant so React can compare it. */
@@ -106,21 +120,18 @@ export const historyStore = {
     await historyStore.load();
     let added = 0;
     const next = [...entries];
+    const finalId = new Map<string, string>();
     for (const e of list) {
-      const i = next.findIndex((x) => x.id === e.id);
-      const defined = Object.fromEntries(Object.entries(e).filter(([, v]) => v !== undefined)) as Partial<HistoryEntry>;
+      const i = next.findIndex((x) => sameReel(x, e));
+      const defined = definedOnly(e) as Partial<HistoryEntry>;
+      finalId.set(e.id, i >= 0 ? next[i].id : e.id);
       if (i >= 0) {
         const old = next[i];
         // Imports only fill gaps (an old file shouldn't undo newer numbers); the app's own results replace.
         const merged: HistoryEntry = opts.fillOnly
-          ? {
-              ...defined,
-              ...Object.fromEntries(Object.entries(old).filter(([, v]) => v !== undefined)),
-              prompt: defined.prompt ?? old.prompt,
-              info: old.info || defined.info ? ({ ...defined.info, ...old.info } as ReelInfo) : undefined,
-            } as HistoryEntry
-          : { ...old, ...defined, info: old.info || defined.info ? ({ ...old.info, ...defined.info } as ReelInfo) : undefined };
-        next[i] = { ...merged, id: old.id, source: old.source, createdAt: old.createdAt, updatedAt: Date.now() };
+          ? ({ ...defined, ...definedOnly(old), prompt: old.prompt || defined.prompt || "", info: mergeInfo(defined.info, old.info) } as HistoryEntry)
+          : ({ ...old, ...defined, info: mergeInfo(old.info, defined.info) } as HistoryEntry);
+        next[i] = { ...merged, id: old.id, source: old.source, createdAt: Math.min(old.createdAt, defined.createdAt ?? old.createdAt), updatedAt: Date.now() };
       } else {
         added++;
         next.unshift({ source: "app", createdAt: Date.now(), hasFile: false, title: e.id, prompt: "", ...defined, updatedAt: Date.now() } as HistoryEntry);
@@ -129,7 +140,9 @@ export const historyStore = {
     entries = next;
     emit();
     persist();
-    for (const [id, file] of files ?? []) {
+    for (const [inputId, file] of files ?? []) {
+      const id = finalId.get(inputId) ?? inputId;
+      if (historyStore.get(id)?.hasFile) continue;
       if (await saveFile(fileKey(id), file)) historyStore.patch(id, { hasFile: true });
     }
     return added;
@@ -146,9 +159,10 @@ export const historyStore = {
   },
 };
 
-// ---------- importing a batch-script folder ----------
+// ---------- importing prompt files ----------
 
 const VIDEO_EXT = /\.(mp4|mov|webm|avi|wmv|3gp|mkv)$/i;
+const SCENE_LINE = /^\s*\d+(?:\.\d+)?\s*[-–]\s*\d+(?:\.\d+)?\s*s\s*:/m;
 
 interface BatchMeta {
   byUrl?: Record<string, string>;
@@ -160,10 +174,14 @@ interface BatchMeta {
 }
 
 /**
- * Turns the files of a picked folder (a batch output folder, or the folder of videos with its prompts/ inside)
- * into history entries: each prompt .txt with the details saved in .reels.json, and its video when it's there.
+ * Turns picked files into history entries. Accepts any mix of:
+ * - prompt .txt files from the batch script, with the details saved next to them in .reels.json;
+ * - ALL_PROMPTS.txt files downloaded from the app or written by the batch script (split into one entry per
+ *   video, with the link, numbers and description read back from each section);
+ * - the videos themselves (kept with their prompt so on-screen text, cuts and audio can be read later).
+ * The same reel found in several files becomes one entry: the most detailed / newest copy wins.
  */
-export async function entriesFromFolder(
+export async function entriesFromFiles(
   files: File[],
   promptFromFile: (text: string) => string,
 ): Promise<{ entries: HistoryEntry[]; videos: Map<string, File>; skipped: number }> {
@@ -178,42 +196,69 @@ export async function entriesFromFolder(
     }
   }
   const videos = files.filter((f) => VIDEO_EXT.test(f.name));
-  const txts = files.filter((f) => f.name.endsWith(".txt") && !/^(ALL_PROMPTS|_log_)/.test(f.name) && !/cookies/i.test(f.name));
-  const out: HistoryEntry[] = [];
+  // Individual prompt files first (they carry the most detail), then combined files; newest first within each.
+  const txts = files
+    .filter((f) => /\.txt$/i.test(f.name) && !/^_log_/.test(f.name) && !/cookies/i.test(f.name))
+    .sort((a, b) => Number(/^ALL_PROMPTS/i.test(a.name)) - Number(/^ALL_PROMPTS/i.test(b.name)) || b.lastModified - a.lastModified);
+
+  const byKey = new Map<string, HistoryEntry>();
   const outVideos = new Map<string, File>();
   let skipped = 0;
+  const add = (e: HistoryEntry) => {
+    const key = reelId(e.link) ?? e.id;
+    const old = byKey.get(key);
+    if (!old) return void byKey.set(key, e);
+    // Keep the first (more detailed / newer) copy; fill its gaps from this one.
+    byKey.set(key, {
+      ...definedOnly(e),
+      ...definedOnly(old),
+      info: mergeInfo(e.info, old.info),
+      createdAt: Math.min(old.createdAt, e.createdAt),
+    } as HistoryEntry);
+  };
+
   for (const t of txts) {
-    const text = await t.text();
-    const prompt = promptFromFile(text);
-    // A prompt has time-coded scenes ("0-3s: …"); anything else in the folder isn't one.
-    if (!/^\s*\d+(?:\.\d+)?\s*[-–]\s*\d+(?:\.\d+)?\s*s\s*:/m.test(prompt)) {
-      skipped++;
-      continue;
+    const raw = await t.text();
+    const sections = /^={5,} .+ ={5,}$/m.test(raw) ? splitAllPrompts(raw) : [{ title: t.name.replace(/\.txt$/i, ""), text: raw }];
+    const single = sections.length === 1 && !/^ALL_PROMPTS/i.test(t.name);
+    const meta = single ? (metas.get(dirOf(rel(t))) ?? {}) : {};
+    for (const sec of sections) {
+      const prompt = promptFromFile(sec.text);
+      // A prompt has time-coded scenes ("0-3s: …"); anything else isn't one.
+      if (!SCENE_LINE.test(prompt)) {
+        skipped++;
+        continue;
+      }
+      const name = single ? t.name : `${sec.title}.txt`;
+      const info = mergeInfo(parseReelHeader(sec.text), meta.info?.[name]);
+      const link = info?.url ?? Object.entries(meta.byUrl ?? {}).find(([, v]) => v === name)?.[0];
+      const id = link ? linkKey(link) : `file:${sec.title.toLowerCase()}`;
+      const video =
+        videos.find((v) => v.name.replace(VIDEO_EXT, "") === sec.title) ??
+        (info?.id ? videos.find((v) => v.name.includes(info.id!)) : undefined);
+      if (video) outVideos.set(reelId(link) ?? id, video);
+      add({
+        id,
+        title: sec.title,
+        link,
+        info,
+        prompt,
+        onScreen: meta.ocr?.[name],
+        shots: meta.shots?.[name],
+        audio: meta.audio?.[name],
+        model: meta.models?.[name],
+        source: "import",
+        createdAt: t.lastModified || Date.now(),
+        updatedAt: Date.now(),
+        hasFile: false,
+      });
     }
-    const meta = metas.get(dirOf(rel(t))) ?? {};
-    const base = t.name.replace(/\.txt$/, "");
-    const info = meta.info?.[t.name];
-    const link = info?.url ?? Object.entries(meta.byUrl ?? {}).find(([, v]) => v === t.name)?.[0];
-    const id = link ? linkKey(link) : `file:${base.toLowerCase()}`;
-    const video =
-      videos.find((v) => v.name.replace(VIDEO_EXT, "") === base) ??
-      (info?.id ? videos.find((v) => v.name.includes(info.id!)) : undefined);
-    if (video) outVideos.set(id, video);
-    out.push({
-      id,
-      title: base,
-      link,
-      info,
-      prompt,
-      onScreen: meta.ocr?.[t.name],
-      shots: meta.shots?.[t.name],
-      audio: meta.audio?.[t.name],
-      model: meta.models?.[t.name],
-      source: "import",
-      createdAt: t.lastModified || Date.now(),
-      updatedAt: Date.now(),
-      hasFile: false,
-    });
   }
-  return { entries: out, videos: outVideos, skipped };
+  const entries = [...byKey.values()];
+  const videosById = new Map<string, File>();
+  for (const e of entries) {
+    const v = outVideos.get(reelId(e.link) ?? e.id);
+    if (v) videosById.set(e.id, v);
+  }
+  return { entries, videos: videosById, skipped };
 }

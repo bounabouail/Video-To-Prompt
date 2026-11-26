@@ -176,6 +176,9 @@ prompts folder, and writes `COMMENTS_VS_TEXT.md`.
 The **History** tab keeps every prompt this tool has made, on this computer, even after you clear the queue:
 
 - **Finished videos are added automatically** (with their video, so they can be re-read later).
+- **Import files** brings back older prompts: pick the `ALL_PROMPTS.txt` files you downloaded from the app (several
+  at once) — each is split into one prompt per video, with its link, numbers and description read back. The same
+  reel found in several files becomes one entry.
 - **Import folder** adds prompts made with the batch script: pick the folder with the prompt `.txt` files and
   `.reels.json` (or the video folder that contains it); videos next to the prompts are imported too.
 - Each prompt shows what it's **missing** compared with what the tool reads today (views, likes/comments,
