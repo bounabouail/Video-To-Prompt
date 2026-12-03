@@ -49,3 +49,6 @@ instagram-cookies.txt
 
 # Python caches
 __pycache__/
+
+# batch --account output (videos and prompts)
+/accounts/

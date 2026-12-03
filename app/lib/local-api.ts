@@ -4,8 +4,53 @@
 // this computer). Shared by the work queue and the History tab.
 
 import { describeTextStyles, isAbortError } from "./gemini";
-import { detectPlatform, idFromUrl, type AudioAnalysis, type OnScreenSegment, type ReelInfo, type Shot } from "./reel-format";
+import { detectPlatform, idFromUrl, type AudioAnalysis, type ListedReel, type OnScreenSegment, type ReelInfo, type Shot } from "./reel-format";
 import { applyTextStyles, fillMissingStyles } from "./text-style";
+
+/**
+ * Every reel of an Instagram account, with views / likes / comment counts, via the local /api/account-reels route.
+ * `onReels` gets each batch as it arrives (12 per Instagram request). Resolves with the total, or throws.
+ */
+export async function listAccountReels(account: string, onReels: (reels: ListedReel[]) => void, signal?: AbortSignal): Promise<number> {
+  const res = await fetch("/api/account-reels", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ account }),
+    signal,
+  });
+  if (!res.ok || !res.body) {
+    const d = await res.json().catch(() => null);
+    throw new Error(d?.error ?? `Couldn't list the account's reels (HTTP ${res.status}).`);
+  }
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buf = "";
+  let count = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += value;
+    const lines = buf.split("\n");
+    buf = lines.pop() ?? "";
+    const batch: ListedReel[] = [];
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      const msg = JSON.parse(line);
+      if (msg.reel) batch.push(msg.reel);
+      else if (msg.error) {
+        if (batch.length) onReels(batch);
+        throw new Error(count + batch.length ? `${msg.error} (stopped after ${count + batch.length} reels)` : msg.error);
+      } else if (typeof msg.done === "number") {
+        if (batch.length) onReels(batch);
+        return msg.done;
+      }
+    }
+    if (batch.length) {
+      count += batch.length;
+      onReels(batch);
+    }
+  }
+  return count;
+}
 
 /** Followers / latest post / total posts for an Instagram account, via the local /api/profile route. */
 export async function fetchAccountStats(

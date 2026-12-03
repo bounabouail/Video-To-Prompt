@@ -94,6 +94,10 @@ export function classifyGeminiError(status: number | undefined, rawMessage: stri
   if (status === 500 || status === 502 || status === 503 || status === 504) {
     return { kind: "overload", message: status === 503 ? "overloaded (high demand)" : `server error ${status}` };
   }
+  // A dropped connection (Wi-Fi blip, Gemini closing the socket under load) is worth retrying, not fatal.
+  if (status === undefined && /fetch failed|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|network/i.test(text)) {
+    return { kind: "overload", message: "network error" };
+  }
   if (status === 401 || status === 403 || /API key not valid|API_KEY_INVALID|permission denied|PERMISSION_DENIED/i.test(text)) {
     return { kind: "auth", message: "API key rejected" };
   }
@@ -133,6 +137,8 @@ export class ModelKeyPool {
   modelUntil = new Map<string, number>();
   keyUntil = new Map<number, number>();
   reasons = new Map<string, string>();
+  /** Recent "high demand" errors per model, from every video running at once. */
+  private overloads = new Map<string, number[]>();
 
   constructor(models: string[], keys: string[]) {
     this.models = [...new Set(models.filter(Boolean))];
@@ -163,6 +169,14 @@ export class ModelKeyPool {
   blockModel(model: string, until: number, reason: string) {
     this.modelUntil.set(model, until);
     this.reasons.set(model, reason);
+  }
+
+  /** Records one overload error; returns how many this model had in the last 90 s (across all videos). */
+  noteOverload(model: string, now = Date.now()): number {
+    const recent = (this.overloads.get(model) ?? []).filter((t) => now - t < 90_000);
+    recent.push(now);
+    this.overloads.set(model, recent);
+    return recent.length;
   }
 
   blockKey(keyIndex: number, reason: string) {
@@ -247,6 +261,12 @@ export async function runWithFallback<T>(opts: {
           continue;
         }
         case "overload": {
+          // Several videos run at once: when they keep hitting "high demand" on the same model, move every one of
+          // them to the next model for a few minutes instead of each sitting through its own retries.
+          if (status !== undefined && pool.noteOverload(next.model, now) >= 3) {
+            pool.blockModel(next.model, now + 5 * 60_000, "overloaded (high demand)");
+            continue;
+          }
           if (overloadTries < MAX_OVERLOAD_RETRIES) {
             overloadTries++;
             const wait = 3000 * 2 ** (overloadTries - 1) + Math.random() * 1000;

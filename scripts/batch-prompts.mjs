@@ -9,9 +9,14 @@
 //   3) Add reel details to prompts made earlier from Instagram files named
 //      <account>_<shortcode>.txt (no Gemini calls, prompts are kept as they are):
 //        pnpm batch --enrich "<promptsFolder>"
+//   4) Every reel of an Instagram account (needs instagram-cookies.txt). The list, with views, likes and
+//      comment counts, comes 12 reels per request (gallery-dl), and processing starts as soon as the first
+//      page arrives:
+//        pnpm batch --account pickaro.us [outFolder] [--limit 500] [--low-res]
 //
-// Output: one .txt per video, ALL_PROMPTS.txt, and reels.csv (links/enrich modes).
-// Needs GEMINI_API_KEY in .env.local for modes 1 and 2. Re-running skips finished videos.
+// Output: one .txt per video, ALL_PROMPTS.txt, and reels.csv (links/account/enrich modes).
+// Needs GEMINI_API_KEY in .env.local for modes 1, 2 and 4. Re-running skips finished videos. When the free
+// Gemini quota runs out, links/account runs keep doing the local work for the rest; re-run later to add prompts.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -21,13 +26,14 @@ import { VIDEO_TO_PROMPT_INSTRUCTION } from "../app/lib/prompt-template.ts";
 import { ModelKeyPool, isAllLimitsError, modelChain, needsVideoOnly, runWithFallback } from "../app/lib/quota.ts";
 import os from "node:os";
 import { spawnSync } from "node:child_process";
-import { commentAnalysisReport, extractLinks, formatPromptFile, formatReelsCsv, promptFromFile, withAccountStats } from "../app/lib/reel-format.ts";
+import { commentAnalysisReport, extractLinks, formatPromptFile, formatReelsCsv, promptFromFile, withAccountStats, withListedNumbers } from "../app/lib/reel-format.ts";
 import { downloadReel, fetchReelInfo, instagramCookiesFile, probeDuration } from "../app/lib/server/ytdlp.ts";
 import { fetchInstagramProfile } from "../app/lib/server/instagram-profile.ts";
 import { readOnScreenText } from "../app/lib/server/ocr.ts";
 import { TEXT_STYLE_INSTRUCTION, TEXT_STYLE_MODELS, applyTextStyles, fillMissingStyles, parseTextStyles } from "../app/lib/text-style.ts";
 import { analyzeAudio } from "../app/lib/server/audio.ts";
 import { closeAllPools } from "../app/lib/server/py-worker.ts";
+import { accountFromInput, listAccountReels } from "../app/lib/server/instagram-reels.ts";
 
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 process.env.V2P_ROOT ??= PROJECT_ROOT; // where ytdlp.ts finds the views plugin and instagram-cookies.txt
@@ -76,14 +82,28 @@ const audioOn = !flag("--no-audio"); // on by default: voice, music, sound effec
 // Videos processed at once (1-8). Each spends most of its time waiting on downloads / Gemini / Instagram; the
 // CPU-heavy steps are capped by the OCR and audio worker pools and Instagram by the site limiter, so 3 is safe.
 const PARALLEL = Math.max(1, Math.min(8, Number(take("--parallel") ?? 3) || 3));
-const [input, outArg] = args;
-if (!input) {
+const accountArg = take("--account"); // every reel of an Instagram account (name, @name or profile link)
+const LIMIT = Math.max(0, Number(take("--limit") ?? 0) || 0); // --account: only the newest N reels
+const relist = flag("--relist"); // --account: fetch the reel list again even if it was saved in the last 24 h
+// Low video resolution: ~3x fewer Gemini tokens per video (more videos per day / per dollar). The on-screen text
+// is read locally at full resolution either way.
+const lowRes = flag("--low-res");
+// When every free model / key is used up: by default links/account runs keep downloading and reading the remaining
+// reels locally (text, cuts, audio, numbers) so the next run only has to write their prompts.
+const stopOnQuota = flag("--stop-on-quota");
+const account = accountArg ? accountFromInput(accountArg) : null;
+if (accountArg && !account) {
+  console.error(`Not an Instagram account: ${accountArg}  (use a name like pickaro.us or a link like https://www.instagram.com/pickaro.us/reels/)`);
+  process.exit(1);
+}
+const [input, outArg] = account ? [undefined, args[0]] : args;
+if (!input && !account) {
   console.error(
-    'Usage:\n  pnpm batch "<videoFolder | links.txt>" [outFolder] [--model <id>]\n  pnpm batch --enrich "<promptsFolder>"',
+    'Usage:\n  pnpm batch "<videoFolder | links.txt>" [outFolder] [--model <id>]\n  pnpm batch --account <name | profile link> [outFolder] [--limit N] [--low-res]\n  pnpm batch --enrich "<promptsFolder>"',
   );
   process.exit(1);
 }
-const linksMode = !enrich && fs.statSync(input).isFile();
+const linksMode = !enrich && !account && fs.statSync(input).isFile();
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const safeName = (s) => s.replace(/[<>:"/\\|?*\x00-\x1f]+/g, "_").replace(/\s+/g, "_").slice(0, 120);
@@ -168,7 +188,7 @@ async function promptFor(filePath) {
       const videoPart = await videoPartFor(client, src, a.keyIndex, uploads);
       const res = await client.models.generateContent({
         model: a.model,
-        config: { mediaResolution: MediaResolution.MEDIA_RESOLUTION_HIGH },
+        config: { mediaResolution: lowRes ? MediaResolution.MEDIA_RESOLUTION_LOW : MediaResolution.MEDIA_RESOLUTION_HIGH },
         contents: [{ role: "user", parts: [videoPart, { text: VIDEO_TO_PROMPT_INSTRUCTION }] }],
       });
       const out = res.text?.trim();
@@ -222,21 +242,50 @@ function printDailyStop(err, tag, left, resumeTarget) {
  * Runs `work(item, i)` on up to PARALLEL items at a time. Setting `ctl.stop` (e.g. every model is out of
  * quota) stops new items from starting; items never started are returned so they can be reported.
  */
-async function forEachParallel(items, work) {
+async function forEachParallel(source, work) {
+  // An array, or a WorkQueue that is still being filled (the account's reel list arrives page by page).
+  const q = Array.isArray(source) ? Object.assign(new WorkQueue(), { items: source, closed: true }) : source;
   const ctl = { stop: false };
   const started = new Set();
   let next = 0;
   const worker = async (w) => {
     if (w > 0) await sleep(w * 1500); // stagger the first requests a little
-    while (!ctl.stop && next < items.length) {
+    while (!ctl.stop) {
+      if (next >= q.items.length) {
+        if (q.closed) break;
+        await q.wait();
+        continue;
+      }
       const i = next++;
       started.add(i);
-      await work(items[i], i, ctl);
-      if (!ctl.stop && next < items.length) await sleep(PAUSE_BETWEEN_MS);
+      await work(q.items[i], i, ctl);
+      if (!ctl.stop && (next < q.items.length || !q.closed)) await sleep(PAUSE_BETWEEN_MS);
     }
   };
-  await Promise.all(Array.from({ length: Math.max(1, Math.min(PARALLEL, items.length)) }, (_, w) => worker(w)));
-  return items.filter((_, i) => !started.has(i));
+  const workers = Array.isArray(source) ? Math.min(PARALLEL, source.length) : PARALLEL;
+  await Promise.all(Array.from({ length: Math.max(1, workers) }, (_, w) => worker(w)));
+  return q.items.filter((_, i) => !started.has(i));
+}
+
+/** Items to process that can keep arriving while the first ones are already being worked on. */
+class WorkQueue {
+  items = [];
+  closed = false;
+  #waiters = [];
+  push(x) {
+    this.items.push(x);
+    this.#wake();
+  }
+  close() {
+    this.closed = true;
+    this.#wake();
+  }
+  wait() {
+    return new Promise((r) => this.#waiters.push(r));
+  }
+  #wake() {
+    for (const r of this.#waiters.splice(0)) r();
+  }
 }
 
 /** Voice, music and sound effects with local open-source tools; never throws (a failure just leaves it out). */
@@ -348,78 +397,189 @@ async function runFolder() {
   return { done, total: videos.length, failed, outDir };
 }
 
-// ---------- mode 2: links file ----------
+// ---------- modes 2 and 4: links file, or every reel of an Instagram account ----------
 
-async function runLinks() {
-  const outDir = outArg ?? path.join(path.dirname(input), "prompts");
+/**
+ * Downloads, reads and writes the prompt for each reel link from `queue` (which may still be filling up). When the
+ * free Gemini quota runs out, the rest still get downloaded and read locally ("pending"), so a later run only has
+ * to write their prompts.
+ */
+async function runReels({ outDir, queue, listed = new Map(), resumeTarget, label }) {
   const videosDir = path.join(outDir, "videos");
   fs.mkdirSync(videosDir, { recursive: true });
-  const { links, skipped } = extractLinks(fs.readFileSync(input, "utf8"));
-  if (skipped.length) console.log(`Skipping ${skipped.length} non-TikTok/Instagram link(s): ${skipped.join(", ")}`);
   const meta = loadMeta(outDir);
   meta.ocr ??= {};
   meta.audio ??= {};
-  console.log(`${links.length} links  ·  model ${model}  ·  ${PARALLEL} at a time${ocrOn ? " + on-screen text" : ""}  ·  output ${outDir}\n`);
+  meta.pending ??= {};
+  const pendingBefore = Object.keys(meta.pending).length;
+  console.log(
+    `${label}  ·  model ${model}${lowRes ? " (low resolution)" : ""}  ·  ${PARALLEL} at a time${ocrOn ? " + on-screen text" : ""}${audioOn ? " + audio" : ""}  ·  output ${outDir}` +
+      (pendingBefore ? `\n${pendingBefore} reel(s) already downloaded and read earlier only need their prompt.` : "") +
+      "\n",
+  );
   const failed = [];
-  const order = new Array(links.length);
+  const order = [];
+  const quota = { out: false, err: null, tag: null };
   let done = 0;
-  let stopNote = null;
-  const notStarted = await forEachParallel(links, async (url, i, ctl) => {
-    const tag = `[${i + 1}/${links.length}] ${url}`;
+  let waiting = 0;
+  const notStarted = await forEachParallel(queue, async (url, i, ctl) => {
+    const total = queue.closed ? queue.items.length : `${queue.items.length}+`;
+    const tag = `[${i + 1}/${total}] ${url}`;
     const existing = meta.byUrl[url];
-    if (existing && fs.existsSync(path.join(outDir, existing))) {
-      console.log(`${tag}  — already done, skipping`);
+    if (existing && fs.existsSync(path.join(outDir, existing)) && !meta.pending[url]) {
       order[i] = existing;
       done++;
       return;
     }
+    if (quota.out && stopOnQuota) {
+      ctl.stop = true;
+      return;
+    }
     try {
       const t0 = Date.now();
-      let dl;
-      try {
-        dl = await downloadReel(url, videosDir);
-      } catch (e) {
-        // Instagram/TikTok sometimes refuse one request; one slower retry usually works.
-        console.log(`   ${tag}: download failed (${e.message}), retrying in 10s`);
-        await sleep(10_000);
-        dl = await downloadReel(url, videosDir);
+      const pend = meta.pending[url];
+      let filePath;
+      let info;
+      if (pend && fs.existsSync(pend.file)) {
+        ({ file: filePath, info } = pend);
+      } else {
+        let dl;
+        try {
+          dl = await downloadReel(url, videosDir);
+        } catch (e) {
+          // Instagram/TikTok sometimes refuse one request; one slower retry usually works.
+          console.log(`   ${tag}: download failed (${e.message}), retrying in 10s`);
+          await sleep(10_000);
+          dl = await downloadReel(url, videosDir);
+        }
+        ({ filePath, info } = dl);
       }
-      const { filePath } = dl;
+      const code = info.id ?? url.match(/\/(?:reels?|p|tv)\/([A-Za-z0-9_-]+)/)?.[1];
+      info = withListedNumbers(info, listed.get(code));
       const tDl = ((Date.now() - t0) / 1000).toFixed(0);
-      // Account lookup, Gemini and OCR don't depend on each other: run them together.
-      const [{ info }, r, vt, audio] = await Promise.all([addAccountStats(dl.info), promptFor(filePath), ocrFor(filePath, tag), audioFor(filePath, tag)]);
+      const txt = pend?.txt ?? `${safeName(`${info.account ?? info.platform}_${info.id ?? i + 1}`)}.txt`;
+      const haveLocal = Boolean(pend?.local);
+      // Account lookup, Gemini, OCR and audio don't depend on each other: run them together.
+      const promptP = quota.out
+        ? Promise.resolve(null)
+        : promptFor(filePath).catch((e) => {
+            if (!isAllLimitsError(e)) throw e;
+            if (!quota.out) Object.assign(quota, { out: true, err: e, tag });
+            return null;
+          });
+      const [{ info: full }, r, vt, audio] = await Promise.all([
+        info.followers !== undefined ? { info } : addAccountStats(info),
+        promptP,
+        haveLocal ? { segments: meta.ocr[txt], shots: meta.shots?.[txt] } : ocrFor(filePath, tag),
+        haveLocal ? meta.audio[txt] : audioFor(filePath, tag),
+      ]);
       const onScreen = vt?.segments;
-      const txt = `${safeName(`${info.account ?? info.platform}_${info.id ?? i + 1}`)}.txt`;
-      fs.writeFileSync(path.join(outDir, txt), formatPromptFile(r.text, info, onScreen, audio, vt?.shots), "utf8");
-      meta.byUrl[url] = txt;
-      meta.info[txt] = info;
+      meta.info[txt] = full;
       if (onScreen) meta.ocr[txt] = onScreen;
       if (vt?.shots) (meta.shots ??= {})[txt] = vt.shots;
       if (audio) meta.audio[txt] = audio;
+      const fmt = (n, lbl) => n !== undefined && `${n.toLocaleString("en-US")} ${lbl}`;
+      const stats = [fmt(full.views, "views"), fmt(full.likes, "likes"), fmt(full.comments, "comments")].filter(Boolean).join(", ");
+      const ocrNote = onScreen ? ` · ${onScreen.length} text line${onScreen.length === 1 ? "" : "s"}` : "";
+      if (!r) {
+        meta.pending[url] = { file: filePath, info: full, txt, local: true };
+        saveMeta(outDir, meta);
+        waiting++;
+        if (stopOnQuota) ctl.stop = true;
+        console.log(`${tag}  ⏸ @${full.account ?? "?"}${stats ? ` (${stats})` : ""} · downloaded and read in ${((Date.now() - t0) / 1000).toFixed(0)}s; prompt waits for Gemini quota`);
+        return;
+      }
+      fs.writeFileSync(path.join(outDir, txt), formatPromptFile(r.text, full, onScreen, audio, vt?.shots), "utf8");
+      meta.byUrl[url] = txt;
+      delete meta.pending[url];
       (meta.models ??= {})[txt] = r.model;
       saveMeta(outDir, meta);
       order[i] = txt;
       done++;
-      const fmt = (n, label) => n !== undefined && `${n.toLocaleString("en-US")} ${label}`;
-      const stats = [fmt(info.followers, "followers"), fmt(info.views, "views"), fmt(info.likes, "likes")].filter(Boolean).join(", ");
-      const ocrNote = onScreen ? ` · ${onScreen.length} on-screen text line${onScreen.length === 1 ? "" : "s"}` : "";
-      console.log(`${tag}  ✓ @${info.account ?? "?"}${stats ? ` (${stats})` : ""} · download ${tDl}s · total ${((Date.now() - t0) / 1000).toFixed(0)}s · ${r.label}${r.videoOnly ? " (picture only)" : ""}${ocrNote}`);
-      if (info.accountNote) console.log(`   account stats: ${info.accountNote}`);
+      console.log(`${tag}  ✓ @${full.account ?? "?"}${stats ? ` (${stats})` : ""} · ${pend ? "saved video" : `download ${tDl}s`} · total ${((Date.now() - t0) / 1000).toFixed(0)}s · ${r.label}${r.videoOnly ? " (picture only)" : ""}${ocrNote}`);
+      if (full.accountNote && i === 0) console.log(`   account stats: ${full.accountNote}`);
     } catch (err) {
-      if (isAllLimitsError(err)) {
-        ctl.stop = true;
-        stopNote ??= { err, tag };
-        failed.push({ name: url, error: "not processed (out of quota)" });
-        return;
-      }
       failed.push({ name: url, error: err.message });
       console.log(`${tag}  ✗ ${err.message}`);
     }
   });
   for (const rest of notStarted) failed.push({ name: rest, error: "not processed (out of quota)" });
-  if (stopNote) printDailyStop(stopNote.err, stopNote.tag, notStarted.length + 1, input);
+  if (quota.out) {
+    console.log(`\n${quota.tag}: ${quota.err.message}`);
+    console.log(
+      `Gemini's free quota ran out. ${waiting} reel(s) were still downloaded and read; their prompts are written on the next run ` +
+        `(add another key to GEMINI_API_KEYS in .env.local, or run again after the daily reset):\n  corepack pnpm batch ${resumeTarget}${outArg ? ` "${outArg}"` : ""}`,
+    );
+  }
   writeCombined(outDir, meta, order.filter(Boolean));
-  return { done, total: links.length, failed, outDir };
+  return { done, total: queue.items.length, failed, outDir, waiting };
+}
+
+async function runLinks() {
+  const outDir = outArg ?? path.join(path.dirname(input), "prompts");
+  fs.mkdirSync(outDir, { recursive: true });
+  const { links, skipped } = extractLinks(fs.readFileSync(input, "utf8"));
+  if (skipped.length) console.log(`Skipping ${skipped.length} non-TikTok/Instagram link(s): ${skipped.join(", ")}`);
+  const queue = Object.assign(new WorkQueue(), { items: links, closed: true });
+  return runReels({ outDir, queue, resumeTarget: `"${input}"`, label: `${links.length} links` });
+}
+
+/** Every reel of an Instagram account: the list streams in (12 per request) while the first reels are processed. */
+async function runAccount() {
+  const outDir = outArg ?? path.join(process.cwd(), "accounts", account);
+  fs.mkdirSync(outDir, { recursive: true });
+  const listFile = path.join(outDir, "reels-list.json");
+  const queue = new WorkQueue();
+  const listed = new Map();
+  const add = (r) => {
+    if (listed.has(r.code)) return;
+    listed.set(r.code, r);
+    queue.push(r.url);
+  };
+  let saved = null;
+  try {
+    saved = JSON.parse(fs.readFileSync(listFile, "utf8"));
+  } catch {
+    // first run
+  }
+  const fresh = saved && !relist && Date.now() - saved.listedAt < 24 * 3600 * 1000 && (!LIMIT || saved.reels.length >= LIMIT);
+  let listing;
+  if (fresh) {
+    for (const r of LIMIT ? saved.reels.slice(0, LIMIT) : saved.reels) add(r);
+    queue.close();
+    console.log(`Reel list of @${account} from ${new Date(saved.listedAt).toLocaleString()} (${saved.reels.length} reels; --relist to refresh).`);
+    listing = Promise.resolve();
+  } else {
+    console.log(`Listing @${account}'s reels with their views, likes and comments (12 per request, paced for Instagram)…`);
+    const t0 = Date.now();
+    let lastLog = 0;
+    listing = listAccountReels(
+      account,
+      (r) => {
+        add(r);
+        if (listed.size - lastLog >= 120) {
+          lastLog = listed.size;
+          console.log(`   list: ${listed.size} reels so far`);
+        }
+      },
+      { limit: LIMIT || undefined, projectRoot: PROJECT_ROOT },
+    )
+      .then((n) => console.log(`   list: all ${n} reels of @${account} in ${Math.round((Date.now() - t0) / 1000)}s`))
+      .catch((e) => console.log(`   list stopped after ${listed.size} reels: ${e.message}`))
+      .finally(() => {
+        if (listed.size) fs.writeFileSync(listFile, JSON.stringify({ account, listedAt: Date.now(), reels: [...listed.values()] }, null, 2), "utf8");
+        queue.close();
+      });
+  }
+  const result = await runReels({
+    outDir,
+    queue,
+    listed,
+    resumeTarget: `--account ${account}${LIMIT ? ` --limit ${LIMIT}` : ""}${lowRes ? " --low-res" : ""}`,
+    label: `@${account}`,
+  });
+  await listing;
+  return result;
 }
 
 // ---------- mode 3: add details to existing prompts ----------
@@ -573,10 +733,10 @@ async function runEnrich() {
 // ---------- main ----------
 
 const t0 = Date.now();
-const result = enrich ? await runEnrich() : linksMode ? await runLinks() : await runFolder();
+const result = enrich ? await runEnrich() : account ? await runAccount() : linksMode ? await runLinks() : await runFolder();
 closeAllPools(); // the OCR / audio workers would otherwise keep the script running
 const csv = fs.existsSync(path.join(result.outDir, CSV_FILE)) ? ` and ${path.join(result.outDir, CSV_FILE)}` : "";
-console.log(`\nDone: ${result.done}/${result.total} in ${Math.round((Date.now() - t0) / 1000)}s. Combined file: ${path.join(result.outDir, ALL_FILE)}${csv}`);
+console.log(`\nDone: ${result.done}/${result.total} in ${Math.round((Date.now() - t0) / 1000)}s. Combined file: ${path.join(result.outDir, ALL_FILE)}${csv}${result.waiting ? `\n${result.waiting} more were downloaded and read; their prompts wait for Gemini quota (run the same command again).` : ""}`);
 if (result.failed.length) {
   console.log(`Failed (${result.failed.length}) — run the same command again to retry just these:`);
   for (const f of result.failed) console.log(`  - ${f.name}: ${f.error}`);

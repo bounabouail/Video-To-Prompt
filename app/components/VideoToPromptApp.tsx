@@ -82,13 +82,15 @@ import {
   formatScenes,
   promptWithOnScreen,
   idFromUrl,
+  accountFromInput,
   withAccountStats,
+  withListedNumbers,
   type AudioAnalysis,
   type OnScreenSegment,
   type Shot,
   type ReelInfo,
 } from "../lib/reel-format";
-import { fetchAccountStats, fetchReel, muteVideo, readAudio, readOnScreen, safeFileName } from "../lib/local-api";
+import { fetchAccountStats, fetchReel, listAccountReels, muteVideo, readAudio, readOnScreen, safeFileName } from "../lib/local-api";
 import { deleteFiles, getValue, loadFile, requestPersistence, saveFile, setValue } from "../lib/persist";
 import { historyStore, linkKey, noHistory, type HistoryEntry } from "../lib/history";
 import { HistoryPanel } from "./HistoryPanel";
@@ -202,6 +204,8 @@ interface QueueItem {
   link?: string;
   /** Public reel details (views, likes…), for link items. */
   info?: ReelInfo;
+  /** Views / likes / comments from the account's reel list (added with a profile link); fresher than the reel page. */
+  listed?: { views: number | null; likes: number | null; comments: number | null };
   path: UploadPath;
   status: ItemStatus;
   step?: UiStep;
@@ -556,10 +560,67 @@ export function VideoToPromptApp() {
     [mutate, toast],
   );
 
+  /** Accounts whose reel list is loading, so pasting the same profile twice doesn't list it twice. */
+  const listingRef = useRef(new Set<string>());
+
+  /** Adds every reel of an Instagram account (profile link), batch by batch while the list loads. */
+  const addAccount = useCallback(
+    async (account: string) => {
+      const key = account.toLowerCase();
+      if (listingRef.current.has(key)) return;
+      listingRef.current.add(key);
+      toast(`Listing @${account}'s reels with their views, likes and comments… (about 1 minute per 100 reels)`);
+      let added = 0;
+      try {
+        const total = await listAccountReels(account, (reels) => {
+          const have = new Set(itemsRef.current.flatMap((it) => (it.link ? [it.link, idFromUrl(it.link) ?? it.link] : [])));
+          const fresh = reels.filter((r) => !have.has(r.url) && !have.has(r.code));
+          if (!fresh.length) return;
+          added += fresh.length;
+          mutate((prev) => [
+            ...prev,
+            ...fresh.map(
+              (r): QueueItem => ({
+                id: crypto.randomUUID(),
+                name: `@${account} · ${linkLabel(r.url)}`,
+                link: r.url,
+                listed: { views: r.views, likes: r.likes, comments: r.comments },
+                path: "inline",
+                status: "queued",
+                stepStarts: {},
+                stepEnds: {},
+                attempt: 1,
+              }),
+            ),
+          ]);
+        });
+        const what = `${added} reel${added === 1 ? "" : "s"} from @${account}`;
+        const extra = total > added ? ` (${total - added} were already in the list)` : "";
+        if (runningRef.current) toast(`Added ${what}${extra}. They'll run after the current videos.`);
+        else toast(`Added ${what}${extra}.`, added ? { label: "Generate now", run: () => startRef.current() } : undefined);
+      } catch (e) {
+        setNotice(`@${account}: ${e instanceof Error ? e.message : String(e)}${added ? ` — ${added} reels were added before it stopped.` : ""}`);
+      } finally {
+        listingRef.current.delete(key);
+      }
+    },
+    [mutate, toast],
+  );
+
   /** Adds TikTok / Instagram links; returns how many were new. `from` names where they came from, for the toast. */
   const addLinks = useCallback(
     (text: string, from?: string): number => {
-      const { links, skipped } = extractLinks(text);
+      const extracted = extractLinks(text);
+      const skipped = extracted.skipped;
+      // Profile links (instagram.com/<name>/ or /reels/) add every reel of the account.
+      const accounts = extracted.links.map((l) => accountFromInput(l)).filter((a): a is string => !!a);
+      for (const a of new Set(accounts)) void addAccount(a);
+      const links = extracted.links.filter((l) => !accountFromInput(l));
+      if (accounts.length && !links.length) {
+        if (!from) setLinkText("");
+        setNotice(null);
+        return 0;
+      }
       const existing = new Set(itemsRef.current.map((it) => it.link).filter(Boolean));
       const fresh = links.filter((l) => !existing.has(l));
       const added: QueueItem[] = fresh.map((link) => ({
@@ -590,7 +651,7 @@ export function VideoToPromptApp() {
       }
       return added.length;
     },
-    [mutate, toast],
+    [mutate, toast, addAccount],
   );
 
   const removeItem = useCallback(
@@ -672,7 +733,7 @@ export function VideoToPromptApp() {
             patch(id, {
               file,
               previewUrl: URL.createObjectURL(file),
-              info: reel.info,
+              info: reel.info ? withListedNumbers(reel.info, next.listed) : reel.info,
               name: reel.info?.account ? `@${reel.info.account} · ${linkLabel(next.link)}` : next.name,
               path: uploadPathFor(file),
             });
@@ -1044,7 +1105,7 @@ export function VideoToPromptApp() {
                     if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) addLinks(linkText);
                   }}
                   rows={4}
-                  placeholder={"One link per line:\nhttps://www.tiktok.com/@user/video/7300000000000000000\nhttps://www.instagram.com/reel/AbCdEfGhIjK/"}
+                  placeholder={"One link per line:\nhttps://www.tiktok.com/@user/video/7300000000000000000\nhttps://www.instagram.com/reel/AbCdEfGhIjK/\nor a whole account: https://www.instagram.com/name/reels/"}
                   className="w-full resize-y rounded-lg border border-[var(--border)] bg-black/30 px-3 py-2 font-mono text-xs leading-relaxed outline-none placeholder:text-[var(--muted-foreground)]/60 focus:border-[var(--accent)]/60"
                   aria-label="TikTok or Instagram links"
                 />

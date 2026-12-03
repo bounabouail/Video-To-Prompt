@@ -54,6 +54,37 @@ export function extractLinks(text: string): { links: string[]; skipped: string[]
   return { links, skipped };
 }
 
+/** One reel from an account's Reels tab, with the numbers the list shows (see scripts/ig_reels_list.py). */
+export interface ListedReel {
+  code: string;
+  url: string;
+  views: number | null;
+  likes: number | null;
+  comments: number | null;
+  pinned: boolean;
+  commentsOff: boolean;
+  countsHidden: boolean;
+}
+
+/** "pickaro.us", "@pickaro.us" or an instagram.com/<name>/ (or /reels/) link → the account name, else null. */
+export function accountFromInput(text: string): string | null {
+  const t = text.trim();
+  const m = t.match(/^(?:https?:\/\/)?(?:www\.)?instagram\.com\/([A-Za-z0-9._]{1,30})\/?(?:reels\/?)?(?:[?#].*)?$/i);
+  if (m) return ["reel", "reels", "p", "tv", "stories", "explore"].includes(m[1].toLowerCase()) ? null : m[1];
+  const at = t.match(/^@?([A-Za-z0-9._]{1,30})$/);
+  return at ? at[1] : null;
+}
+
+/** The account list's numbers win over a reel page's: they are fresher, and views are always there. */
+export function withListedNumbers(info: ReelInfo, listed?: Pick<ListedReel, "views" | "likes" | "comments"> | null): ReelInfo {
+  if (!listed) return info;
+  const out = { ...info };
+  if (listed.views != null) out.views = listed.views;
+  if (listed.likes != null) out.likes = listed.likes;
+  if (listed.comments != null) out.comments = listed.comments;
+  return out;
+}
+
 /** Instagram reel shortcode or TikTok video id from the URL, when it is in the URL. */
 export function idFromUrl(url: string): string | undefined {
   const ig = url.match(/instagram\.com\/(?:[^/]+\/)?(?:reels?|p|tv)\/([A-Za-z0-9_-]+)/i);

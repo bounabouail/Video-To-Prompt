@@ -8,6 +8,9 @@ yt-dlp[default,curl-cffi]
 # Instagram account stats: followers, latest post date
 instaloader
 
+# Every reel of an account with views / likes / comments, 12 per request (batch --account, profile links in the app)
+gallery-dl
+
 # On-screen text (captions, hooks, CTAs), offline OCR
 rapidocr
 onnxruntime

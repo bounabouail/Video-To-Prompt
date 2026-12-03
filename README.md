@@ -144,11 +144,15 @@ platforms handle:
 | On-screen text + cuts | 2 background workers that keep RapidOCR loaded (`V2P_OCR_WORKERS`) |
 | Audio | 1 background worker that keeps PANNs + Whisper loaded, about 1 GB (`V2P_AUDIO_WORKERS`) |
 | Instagram requests | at most 2 at once, 1.5 s apart (`V2P_INSTAGRAM_PARALLEL`, `V2P_INSTAGRAM_GAP_MS`) |
+| Whole account list | 12 reels per request with views, likes and comments (gallery-dl): 462 reels in about 6 minutes; videos start processing as the first page arrives |
 | TikTok requests | at most 4 at once |
 
 - Within one video, the download, account stats, on-screen text, cuts, audio and Gemini overlap.
 - The workers start on first use and stop after 5 idle minutes to give the memory back.
-- Per-minute Gemini limits wait exactly as long as Gemini asks; overloaded models are left after 2 tries.
+- Per-minute Gemini limits wait exactly as long as Gemini asks. When videos running at once keep getting "high
+  demand" from a model, all of them move to the next model for 5 minutes instead of each retrying on its own.
+- When the free daily quota runs out, link and account runs keep downloading and reading the rest locally (text,
+  cuts, audio, numbers); the next run only has to write their prompts.
 - Measured on a 4-core laptop: 6 reels' on-screen text, cuts and audio in 169 s instead of 413 s (2.4×), same results.
 
 ## Limits, backup keys and auto-switch
@@ -177,7 +181,17 @@ Free Gemini models have per-minute and per-day limits. The app and the batch scr
 pnpm batch "path/to/video-folder"            # every video in a folder
 pnpm batch "path/to/links.txt"               # TikTok / Instagram links, one per line
 pnpm batch --enrich "path/to/prompts-folder" # add reel details to prompts of <account>_<shortcode> Instagram files
+pnpm batch --account pickaro.us              # every reel of an Instagram account (needs instagram-cookies.txt)
 ```
+
+**Whole account** (`--account <name or profile link> [outFolder]`, default `accounts/<name>/`): lists the account's
+Reels tab with [gallery-dl](https://github.com/mikf/gallery-dl) (`python -m pip install -U gallery-dl`), 12 reels per
+request with views, likes and comment counts, paced the way Instagram tolerates. The list is saved in
+`reels-list.json` and reused for 24 hours (`--relist` to refresh); `--limit N` takes only the newest N.
+`--low-res` sends the video to Gemini at low resolution, about 3x fewer tokens per video (more videos per day or
+per dollar; the on-screen text is still read locally at full resolution). When the free quota runs out the run
+keeps doing the local work; run the same command again later and only the prompts are left (`--stop-on-quota`
+stops instead). In the app, paste a profile link (`https://www.instagram.com/name/reels/`) to add all its reels.
 
 Writes one `.txt` per video, `ALL_PROMPTS.txt` and `reels.csv`; re-running skips finished items. Put
 `GEMINI_API_KEY=...` (or `GEMINI_API_KEYS=key1,key2`) in `.env.local`; `--model <id>` picks the first model,
