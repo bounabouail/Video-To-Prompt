@@ -110,10 +110,13 @@ reels that ask for a comment on screen, only in the description, or not at all; 
 
 Each video's audio is analysed on your computer with open-source tools and written to its `.txt`: an `AUDIO:`
 block, plus each scene of the prompt gets ` Audio: …` for what is heard during it. `reels.csv` gains `music`,
-`music_bpm`, `music_style`, `voice_language`, `voice_transcript` and `sound_effects`.
+`song`, `song_artist`, `song_part`, `song_link`, `music_bpm`, `music_style`, `voice_language`, `voice_transcript`
+and `sound_effects`.
 
 ```
 AUDIO:
+Song: "Beggin (original Version)" by Madcon (So Dark the Con of Man, 2007 · Hip-Hop/Rap) · the part from about 0:20 of the song
+Song links: https://www.shazam.com/track/45655608/…  https://open.spotify.com/search/…  https://music.apple.com/…
 Music: "original sound" by tiff (TikTok sound) · 0-11s · about 75 BPM · Pop music, Rhythm and blues
 Voice (English):
   0-2s: "3, 2, 1"
@@ -125,9 +128,11 @@ Sound effects: 8-10s tools
 | When music, speech and sound effects happen (AudioSet's 527 sounds) | [PANNs](https://github.com/qiuqiangkong/panns_inference) |
 | What is said (transcript, language), kept apart from sung lyrics | [faster-whisper](https://github.com/SYSTRAN/faster-whisper) (`small`; `V2P_WHISPER_MODEL=medium` for harder audio) |
 | Music tempo (BPM) and beats | [librosa](https://librosa.org) |
-| Song name | TikTok's own sound name, via yt-dlp (Instagram doesn't share it) |
+| Song name, artist, album, year, genre, which part of the song | [ShazamIO](https://github.com/shazamio/ShazamIO): a short audio fingerprint (not the audio) is sent to Shazam, one request at a time, 20 s timeout; `V2P_SONG=0` turns it off. TikTok's own sound name is shown too. Original sounds and voice-overs show "no known song". |
 
-Setup, once (about 1 GB): run `scripts\setup-audio.cmd`. It creates a separate Python environment in
+Setup, once (about 1 GB): run `scripts\setup-audio.cmd` (already set up? add the song step with
+`%USERPROFILE%\.v2p\venv\Scripts\python -m pip install -U shazamio`). `--enrich` and History's "Update missing" add the song
+to prompts made before. It creates a separate Python environment in
 `%USERPROFILE%\.v2p\venv` (PyTorch's file paths are too long for the Microsoft Store Python) and downloads the
 PANNs and Whisper models. Runs alongside Gemini (about 7-20 s per reel); turn off in the script with `--no-audio`.
 

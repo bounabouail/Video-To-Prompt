@@ -617,6 +617,9 @@ async function runEnrich() {
     // With your Instagram login (instagram-cookies.txt), fetch the reel once more for its views.
     const loggedIn = !!instagramCookiesFile();
     if (loggedIn && !flags.loginViews && prev?.views === undefined) flags.reel = false;
+    // Audio read before song recognition existed: listen again for the song's name.
+    const oldAudio = meta.audio?.[f];
+    if (flags.audio && oldAudio && oldAudio.song === undefined && !oldAudio.noAudio) flags.audio = false;
     if (flags.reel && flags.account && (flags.textStyle || !ocrOn) && (flags.audio || !audioOn)) {
       // Nothing new to fetch, but re-export so the file follows the current format.
       fs.writeFileSync(path.join(outDir, f), formatPromptFile(promptFromFile(text), meta.info[f], meta.ocr?.[f], meta.audio?.[f], meta.shots?.[f]), "utf8");
@@ -716,7 +719,7 @@ async function runEnrich() {
       fmt(info.likes, "likes"),
       meta.ocr?.[f] && `${meta.ocr[f].length} on-screen text lines`,
       meta.shots?.[f] && `${meta.shots[f].length} shots`,
-      meta.audio?.[f] && `audio: ${[meta.audio[f].music ? `music${meta.audio[f].music.bpm ? ` ${meta.audio[f].music.bpm} BPM` : ""}` : "no music", `${meta.audio[f].voice.length} voice lines`, `${meta.audio[f].effects.length} effects`].join(", ")}`,
+      meta.audio?.[f] && `audio: ${[meta.audio[f].music ? `music${meta.audio[f].music.bpm ? ` ${meta.audio[f].music.bpm} BPM` : ""}` : "no music", `${meta.audio[f].voice.length} voice lines`, `${meta.audio[f].effects.length} effects`, meta.audio[f].song && `song ${meta.audio[f].song.title}${meta.audio[f].song.artist ? ` by ${meta.audio[f].song.artist}` : ""}`].filter(Boolean).join(", ")}`,
     ].filter(Boolean).join(" · ");
     if (problems.length) {
       failed.push({ name: f, error: problems.join(" | ") });

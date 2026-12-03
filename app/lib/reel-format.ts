@@ -380,6 +380,34 @@ export interface AudioAnalysis {
   lyrics: TimedText[];
   music: { segments: [number, number][]; coverage: number; bpm: number | null; beats: number[]; style: string[] } | null;
   effects: { start: number; end: number; label: string; score: number }[];
+  /** The song, recognized by Shazam (ShazamIO); null when no song matched, absent when not checked. */
+  song?: Song | null;
+}
+
+export interface Song {
+  title: string;
+  artist?: string | null;
+  album?: string | null;
+  released?: string | null;
+  genre?: string | null;
+  shazamUrl?: string | null;
+  spotifyUrl?: string | null;
+  appleMusicUrl?: string | null;
+  /** Where in the song the matched part is (seconds), e.g. 41 = the part 0:41 into the song. */
+  songTime?: number | null;
+}
+
+const mmss = (t: number) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
+
+/** "The Fate of Ophelia" by Taylor Swift */
+export function songName(song: Song): string {
+  return `${quoteText(song.title)}${song.artist ? ` by ${song.artist}` : ""}`;
+}
+
+/** "The Fate of Ophelia" by Taylor Swift (The Life of a Showgirl, 2025 · Pop) · part from about 0:41 of the song */
+function songDescription(song: Song): string {
+  const extra = [[song.album, song.released].filter(Boolean).join(", "), song.genre].filter(Boolean).join(" · ");
+  return `${songName(song)}${extra ? ` (${extra})` : ""}${song.songTime != null ? ` · the part from about ${mmss(song.songTime)} of the song` : ""}`;
 }
 
 const LANGUAGE_NAME: Record<string, string> = {
@@ -410,6 +438,13 @@ export function formatAudioBlock(audio: AudioAnalysis, info?: ReelInfo): string 
   if (audio.noAudio) return "(the video has no sound)";
   const lines: string[] = [];
   const music = musicDescription(audio, info);
+  if (audio.song) {
+    lines.push(`Song: ${songDescription(audio.song)}`);
+    const links = [audio.song.shazamUrl, audio.song.spotifyUrl, audio.song.appleMusicUrl].filter(Boolean);
+    if (links.length) lines.push(`Song links: ${links.join("  ")}`);
+  } else if (audio.song === null) {
+    lines.push("Song: no known song recognized (original sound, voice-over or not in Shazam)");
+  }
   lines.push(`Music: ${music ?? "none"}`);
   if (audio.voice.length) {
     const lang = audio.language ? ` (${LANGUAGE_NAME[audio.language] ?? audio.language})` : "";
@@ -493,7 +528,7 @@ export function promptWithOnScreen(prompt: string, segments?: OnScreenSegment[],
     for (const e of audio.effects) for (const b of beatsFor(beats, e.start, e.end)) add(sound, b.idx, e.label.toLowerCase());
     const m = audio.music;
     if (m) {
-      const detail = [m.bpm ? `${m.bpm} BPM` : "", ...m.style.map((s) => s.toLowerCase())].filter(Boolean).join(", ");
+      const detail = [audio.song ? songName(audio.song) : "", m.bpm ? `${m.bpm} BPM` : "", ...m.style.map((s) => s.toLowerCase())].filter(Boolean).join(", ");
       for (const [a, z] of m.segments) {
         const startBeat = beatsFor(beats, a, Math.min(a + 1, z))[0];
         add(sound, startBeat.idx, a < 0.75 ? `music throughout${detail ? ` (${detail})` : ""}` : `music starts${detail ? ` (${detail})` : ""}`);
@@ -633,7 +668,7 @@ const CSV_COLUMNS = [
   "views", "likes", "comments", "shares", "saves", "comments_per_1k_likes", "description", "hashtags", "hashtag_count", "on_screen_text",
   "comment_cta", "comment_cta_word", "text_blocks", "text_position", "text_size_px", "text_font", "text_look",
   "shots", "shot_min_s", "shot_max_s", "shot_avg_s",
-  "music", "music_bpm", "music_style", "voice_language", "voice_transcript", "sound_effects", "prompt_file",
+  "music", "song", "song_artist", "song_part", "song_link", "music_bpm", "music_style", "voice_language", "voice_transcript", "sound_effects", "prompt_file",
 ] as const;
 
 function csvCell(v: unknown): string {
@@ -668,7 +703,9 @@ export function formatReelsCsv(
         mostCommon(blocks.map((b) => [b.style?.weight, b.style?.font].filter(Boolean).join(" ")).filter(Boolean)),
         mostCommon(blocks.map((b) => styleLabel(b.style)).filter(Boolean)),
         st?.count, st && s1(st.min), st && s1(st.max), st && s1(st.avg),
-        info.music ?? (audio?.music ? "music (unnamed)" : audio ? "none" : undefined),
+        info.music ?? (audio?.song ? `${audio.song.title}${audio.song.artist ? ` - ${audio.song.artist}` : ""}` : audio?.music ? "music (unnamed)" : audio ? "none" : undefined),
+        audio?.song?.title, audio?.song?.artist, audio?.song?.songTime != null ? mmss(audio.song.songTime) : undefined,
+        audio?.song?.shazamUrl ?? audio?.song?.spotifyUrl,
         audio?.music?.bpm, audio?.music?.style.join(", "),
         audio?.language, audio?.voice.map((v) => v.text).join(" | "),
         audio?.effects.map((e) => `${Math.floor(e.start)}s ${e.label}`).join(" | "),

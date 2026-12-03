@@ -110,7 +110,7 @@ async function updateEntry(
   if (info) patch.info = info;
 
   const needText = miss.includes("text") || miss.includes("font") || miss.includes("cuts");
-  const needAudio = miss.includes("audio");
+  const needAudio = miss.includes("audio") || miss.includes("song"); // the song comes with the audio step
   if (needText || needAudio) {
     let file = e.hasFile ? await loadFile(fileKey(e.id)) : undefined;
     if (!file && e.link && !gone) {

@@ -4,13 +4,16 @@ Usage:  <venv python> scripts/audio_analyze.py <video>
 Prints one JSON object on the last line:
   {"duration", "language", "voice": [{start, end, text}], "lyrics": [{start, end, text}],
    "music": {"segments": [{start, end}], "coverage", "bpm", "beats": [...], "style": [...]},
-   "effects": [{start, end, label, score}], "seconds"}
+   "effects": [{start, end, label, score}],
+   "song": {title, artist, album, released, genre, shazamUrl, spotifyUrl, appleMusicUrl, songTime} | null, "seconds"}
 or {"error": "..."}.
 
 Open-source tools, all running on this computer:
   - PANNs (Cnn14 sound-event detection, AudioSet's 527 sound classes) — when music, speech and effects happen
   - faster-whisper — speech to text (model "medium" if downloaded, otherwise "small"; V2P_WHISPER_MODEL overrides)
   - librosa — music tempo (BPM) and beat times
+  - ShazamIO (https://github.com/shazamio/ShazamIO) — the song's name and artist. Not offline: a short audio
+    fingerprint (not the audio) is sent to Shazam. V2P_SONG=0 turns it off.
 Runs in its own Python environment (default C:\\Users\\<you>\\.v2p\\venv) because PyTorch's file paths are too
 long for the Microsoft Store Python. Called by app/lib/server/audio.ts.
 """
@@ -103,6 +106,84 @@ def get_whisper():
 _whisper_lock = threading.Lock()
 
 
+# ---------- song name (ShazamIO) ----------
+
+SONG_TIMEOUT = float(os.environ.get("V2P_SONG_TIMEOUT", "20"))  # Shazam sometimes throttles; don't hold the video
+SONG_GAP = 1.0  # seconds between Shazam requests from this worker
+_song_lock = threading.Lock()
+_song_last = [0.0]
+
+
+def song_enabled():
+    if os.environ.get("V2P_SONG", "1").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    try:
+        import shazamio  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def _song_from(out: dict):
+    tr = out.get("track") or {}
+    if not tr.get("title"):
+        return None
+    meta = {}
+    for sec in tr.get("sections") or []:
+        if sec.get("type") == "SONG":
+            meta = {m.get("title"): m.get("text") for m in sec.get("metadata") or []}
+    apple = None
+    for opt in (tr.get("hub") or {}).get("options") or []:
+        for act in opt.get("actions") or []:
+            uri = act.get("uri") or ""
+            if uri.startswith("https://music.apple.com") or uri.startswith("https://itunes.apple.com"):
+                apple = apple or uri.split("?")[0]
+    from urllib.parse import quote
+
+    title, artist = tr.get("title"), tr.get("subtitle")
+    match = (out.get("matches") or [{}])[0]
+    offset = match.get("offset")
+    return {
+        "title": title,
+        "artist": artist,
+        "album": meta.get("Album"),
+        "released": meta.get("Released"),
+        "genre": ((tr.get("genres") or {}).get("primary")),
+        "shazamUrl": tr.get("url"),
+        "spotifyUrl": f"https://open.spotify.com/search/{quote(f'{title} {artist or ''}'.strip())}",
+        "appleMusicUrl": apple,
+        # Where in the song the matched part sits (seconds), e.g. the chorus at 0:41.
+        "songTime": round(float(offset), 1) if isinstance(offset, (int, float)) and offset >= 0 else None,
+    }
+
+
+def recognize_song(wav16: str):
+    """Song name via Shazam, or None (no match, no network, throttled, ShazamIO missing). Never raises."""
+    import asyncio
+
+    try:
+        from shazamio import Shazam
+    except ImportError:
+        return None
+    with _song_lock:  # one request at a time per worker, spaced out
+        wait = _song_last[0] + SONG_GAP - time.time()
+        if wait > 0:
+            time.sleep(wait)
+        try:
+            async def go():
+                return await asyncio.wait_for(Shazam().recognize(wav16), SONG_TIMEOUT)
+
+            with contextlib.redirect_stdout(sys.stderr), warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                out = asyncio.run(go())
+            return _song_from(out or {})
+        except Exception as e:  # noqa: BLE001
+            print(f"song recognition skipped: {type(e).__name__}: {e}", file=sys.stderr)
+            return None
+        finally:
+            _song_last[0] = time.time()
+
+
 def check_tools():
     try:
         import numpy  # noqa: F401
@@ -136,13 +217,20 @@ def analyze(video: str) -> dict:
         audio, _ = librosa.load(wav, sr=SR, mono=True)
         duration = len(audio) / SR
         if duration < 0.3 or float(np.sqrt(np.mean(audio**2))) < 1e-4:
-            return {"duration": round(duration, 2), "noAudio": True, "voice": [], "lyrics": [], "music": None, "effects": [], "seconds": round(time.time() - t0, 1)}
+            return {"duration": round(duration, 2), "noAudio": True, "voice": [], "lyrics": [], "music": None, "effects": [], "song": None, "seconds": round(time.time() - t0, 1)}
 
-        # Load Whisper in the background while PANNs works (both release the GIL); a worker already has it.
+        # Load Whisper and ask Shazam for the song in the background while PANNs works (all release the GIL).
         from concurrent.futures import ThreadPoolExecutor
 
-        pool = ThreadPoolExecutor(max_workers=1)
+        pool = ThreadPoolExecutor(max_workers=2)
         whisper_future = pool.submit(get_whisper)
+        song_future = None
+        if song_enabled():
+            # Shazam's decoder rejects some AAC tracks; a plain 16 kHz WAV always works.
+            wav16 = os.path.join(tmp, "s.wav")
+            r16 = subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", wav, "-ar", "16000", wav16], capture_output=True)
+            if r16.returncode == 0:
+                song_future = pool.submit(recognize_song, wav16)
 
         # 1) Sound events over time (PANNs). Its loader prints to stdout, so keep that off our JSON.
         sed = get_sed()
@@ -223,6 +311,7 @@ def analyze(video: str) -> dict:
             if music_segs
             else None,
             "effects": effects,
+            "song": song_future.result() if song_future else None,
             "seconds": round(time.time() - t0, 1),
         }
         pool.shutdown(wait=False)

@@ -27,7 +27,7 @@ export interface HistoryEntry {
   hasFile: boolean;
 }
 
-export type MissingDetail = "stats" | "views" | "account" | "text" | "font" | "cuts" | "audio";
+export type MissingDetail = "stats" | "views" | "account" | "text" | "font" | "cuts" | "audio" | "song";
 
 export const MISSING_LABEL: Record<MissingDetail, string> = {
   stats: "likes/comments",
@@ -37,6 +37,7 @@ export const MISSING_LABEL: Record<MissingDetail, string> = {
   font: "text look",
   cuts: "cuts",
   audio: "audio",
+  song: "song name",
 };
 
 /** What an entry lacks compared with what the tool reads today. */
@@ -51,6 +52,7 @@ export function missingDetails(e: HistoryEntry): MissingDetail[] {
   else if (e.onScreen.some((s) => !s.blocks || s.blocks.some((b) => !b.style))) out.push("font");
   if (!e.shots) out.push("cuts");
   if (!e.audio) out.push("audio");
+  else if (e.audio.song === undefined && !e.audio.noAudio) out.push("song");
   return out;
 }
 

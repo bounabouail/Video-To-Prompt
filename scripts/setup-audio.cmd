@@ -10,10 +10,10 @@ if not exist "%VENV%\Scripts\python.exe" (
   echo Creating the audio environment in %VENV% ...
   python -m venv "%VENV%" || goto :fail
 )
-echo Installing PyTorch (CPU), PANNs, librosa and faster-whisper ...
+echo Installing PyTorch (CPU), PANNs, librosa, faster-whisper and ShazamIO ...
 "%VENV%\Scripts\python.exe" -m pip install -q --upgrade pip
 "%VENV%\Scripts\python.exe" -m pip install -q torch --index-url https://download.pytorch.org/whl/cpu || goto :fail
-"%VENV%\Scripts\python.exe" -m pip install -q panns-inference librosa faster-whisper || goto :fail
+"%VENV%\Scripts\python.exe" -m pip install -q panns-inference librosa faster-whisper shazamio || goto :fail
 
 if not exist "%PANNS%" mkdir "%PANNS%"
 if not exist "%PANNS%\class_labels_indices.csv" (
