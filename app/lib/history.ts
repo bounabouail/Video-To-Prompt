@@ -25,7 +25,30 @@ export interface HistoryEntry {
   /** When the details were last refreshed from the platform. */
   detailsAt?: number;
   hasFile: boolean;
+  /** Why the reel can't be fetched any more (deleted or hidden on the platform), once an update found out. */
+  unavailable?: string;
 }
+
+/** The reel's link: the saved one, or rebuilt from its details (some imported prompts kept only those). */
+export function entryLink(e: Pick<HistoryEntry, "link" | "info" | "title">): string | undefined {
+  if (e.link) return e.link;
+  const i = e.info;
+  if (i?.url && /instagram\.com|tiktok\.com/i.test(i.url)) return i.url;
+  if (i?.platform === "instagram" && i.id) return `https://www.instagram.com/reel/${i.id}/`;
+  if (i?.platform === "tiktok" && i.id && i.account) return `https://www.tiktok.com/@${i.account}/video/${i.id}`;
+  // Batch-script names are <account>_<Instagram shortcode> (11 characters), e.g. akely.lighting_DfdBrFHBkEc.
+  const m = e.title.match(/_([A-Za-z0-9_-]{11})$/);
+  if (m && (!i || i.platform === "instagram")) return `https://www.instagram.com/reel/${m[1]}/`;
+  return undefined;
+}
+
+/** Whether an update can add anything: a saved video to read, or a link to a reel that's still up. */
+export function canUpdate(e: HistoryEntry): boolean {
+  return e.hasFile || (!!entryLink(e) && !e.unavailable);
+}
+
+/** Error text that means the reel itself is gone (see friendlyYtDlpError in app/lib/server/ytdlp.ts). */
+export const isReelGone = (message: string) => /no longer available|unavailable or was removed/i.test(message);
 
 export type MissingDetail = "stats" | "views" | "account" | "text" | "font" | "cuts" | "audio" | "song";
 
@@ -44,9 +67,10 @@ export const MISSING_LABEL: Record<MissingDetail, string> = {
 export function missingDetails(e: HistoryEntry): MissingDetail[] {
   const out: MissingDetail[] = [];
   const i = e.info;
-  const gone = /not found/i.test(i?.accountNote ?? "");
-  if (e.link && (!i || (i.likes === undefined && i.comments === undefined) || i.description === undefined) && !gone) out.push("stats");
-  if (e.link && i && i.views === undefined && !gone) out.push("views");
+  const gone = /not found/i.test(i?.accountNote ?? "") || !!e.unavailable;
+  const link = entryLink(e);
+  if (link && (!i || (i.likes === undefined && i.comments === undefined) || i.description === undefined) && !gone) out.push("stats");
+  if (link && i && i.views === undefined && !gone) out.push("views");
   if (i?.platform === "instagram" && i.account && i.followers === undefined && !gone) out.push("account");
   if (!e.onScreen) out.push("text");
   else if (e.onScreen.some((s) => !s.blocks || s.blocks.some((b) => !b.style))) out.push("font");

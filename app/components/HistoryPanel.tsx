@@ -19,7 +19,10 @@ import {
   Users,
 } from "lucide-react";
 import {
+  canUpdate,
   entriesFromFiles,
+  entryLink,
+  isReelGone,
   fileKey,
   historyStore,
   missingDetails,
@@ -84,17 +87,26 @@ async function updateEntry(
   const notes: string[] = [];
   const patch: Partial<HistoryEntry> = {};
   let info: ReelInfo | undefined = e.info;
-  const gone = /not found/i.test(info?.accountNote ?? "");
+  let gone = /not found/i.test(info?.accountNote ?? "") || !!e.unavailable;
+  // Some imported prompts kept the reel's details but not its link: rebuild it so the reel can be fetched.
+  const link = entryLink(e);
+  if (link && !e.link) patch.link = link;
+  const reelGone = (msg: string) => {
+    if (!isReelGone(msg)) return false;
+    patch.unavailable = msg;
+    gone = true;
+    return true;
+  };
 
-  if (e.link && !gone && (opts.refreshNumbers || miss.includes("stats") || miss.includes("views"))) {
+  if (link && !gone && (opts.refreshNumbers || miss.includes("stats") || miss.includes("views"))) {
     onStep("reel details");
     try {
-      const fresh = await fetchReelDetails(e.link, signal);
+      const fresh = await fetchReelDetails(link, signal);
       info = { ...(info ?? fresh), ...defined(fresh), followers: info?.followers ?? fresh.followers, postsCount: info?.postsCount, latestPostDate: info?.latestPostDate ?? fresh.latestPostDate };
       patch.detailsAt = Date.now();
     } catch (err) {
       if (signal.aborted) throw err;
-      notes.push(`reel details: ${(err as Error).message}`);
+      if (!reelGone((err as Error).message)) notes.push(`reel details: ${(err as Error).message}`);
     }
   }
   if (info?.platform === "instagram" && info.account && info.followers === undefined && !gone) {
@@ -113,18 +125,19 @@ async function updateEntry(
   const needAudio = miss.includes("audio") || miss.includes("song"); // the song comes with the audio step
   if (needText || needAudio) {
     let file = e.hasFile ? await loadFile(fileKey(e.id)) : undefined;
-    if (!file && e.link && !gone) {
+    if (!file && link && !gone) {
       onStep("downloading the video");
       try {
-        file = (await fetchReel(e.link, signal)).file;
+        file = (await fetchReel(link, signal)).file;
         if (await saveFile(fileKey(e.id), file)) patch.hasFile = true;
       } catch (err) {
         if (signal.aborted) throw err;
-        notes.push(`video: ${(err as Error).message}`);
+        if (!reelGone((err as Error).message)) notes.push(`video: ${(err as Error).message}`);
       }
     }
     if (!file) {
-      notes.push("no video to read on-screen text, cuts and audio from (import its folder with the video, or it needs a link)");
+      if (gone && patch.unavailable) notes.push(patch.unavailable);
+      else if (!gone && !link) notes.push("no video or link to read on-screen text, cuts and audio from (import its folder with the video)");
     } else {
       const video = file;
       onStep([needText && "on-screen text and cuts", needAudio && "audio"].filter(Boolean).join(" + "));
@@ -174,6 +187,8 @@ export function HistoryPanel({ apiKeys, toast }: { apiKeys: string[]; toast: (te
   const filesRef = useRef<HTMLInputElement | null>(null);
 
   const withMissing = useMemo(() => entries.filter((e) => missingDetails(e).length), [entries]);
+  // Only the ones an update can complete: the rest have no saved video and no link, or the reel was deleted.
+  const updatable = useMemo(() => withMissing.filter(canUpdate), [withMissing]);
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
     return entries.filter((e) => {
@@ -276,7 +291,11 @@ export function HistoryPanel({ apiKeys, toast }: { apiKeys: string[]; toast: (te
             <p className="text-sm text-[var(--muted-foreground)]">
               Every prompt made with this tool, kept on this computer even after you clear the queue.{" "}
               {entries.length} prompt{entries.length === 1 ? "" : "s"}
-              {withMissing.length ? `, ${withMissing.length} missing details added in later updates` : ", all up to date"}.
+              {withMissing.length ? `, ${withMissing.length} missing details added in later updates` : ", all up to date"}
+              {withMissing.length > updatable.length
+                ? ` (${withMissing.length - updatable.length} can't be updated: no saved video or link, or the reel was deleted)`
+                : ""}
+              .
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
@@ -300,8 +319,14 @@ export function HistoryPanel({ apiKeys, toast }: { apiKeys: string[]; toast: (te
               Import folder
               <input ref={setFolderInput} type="file" multiple className="hidden" onChange={(e) => void importFolder(e.target.files)} />
             </label>
-            <button type="button" className={btnPrimary} disabled={!!progress || !withMissing.length} onClick={() => void runUpdate(withMissing)}>
-              <RefreshCw size={14} /> Update missing ({withMissing.length})
+            <button
+              type="button"
+              className={btnPrimary}
+              disabled={!!progress || !updatable.length}
+              title={withMissing.length > updatable.length ? `${withMissing.length - updatable.length} can't be updated: no saved video and no link, or the reel was deleted` : undefined}
+              onClick={() => void runUpdate(updatable)}
+            >
+              <RefreshCw size={14} /> Update missing ({updatable.length})
             </button>
           </div>
         </div>
@@ -311,8 +336,8 @@ export function HistoryPanel({ apiKeys, toast }: { apiKeys: string[]; toast: (te
           Also refresh views, likes and comments (they change over time) when updating
         </label>
         {refreshNumbers && (
-          <button type="button" className={`${btnGhost} mt-2`} disabled={!!progress || !shown.some((e) => e.link)} onClick={() => void runUpdate(shown.filter((e) => e.link))}>
-            <RefreshCw size={14} /> Refresh numbers of the {shown.filter((e) => e.link).length} shown reels
+          <button type="button" className={`${btnGhost} mt-2`} disabled={!!progress || !shown.some((e) => entryLink(e) && !e.unavailable)} onClick={() => void runUpdate(shown.filter((e) => entryLink(e) && !e.unavailable))}>
+            <RefreshCw size={14} /> Refresh numbers of the {shown.filter((e) => entryLink(e) && !e.unavailable).length} shown reels
           </button>
         )}
 
@@ -461,6 +486,16 @@ export function HistoryPanel({ apiKeys, toast }: { apiKeys: string[]; toast: (te
                   ) : (
                     <p className="mt-1.5 inline-flex items-center gap-1 text-[11px] text-[var(--success)]">
                       <Check size={11} /> All details
+                    </p>
+                  )}
+                  {e.unavailable && !e.hasFile && miss.length > 0 && (
+                    <p className="mt-1 text-[11px] text-[var(--muted-foreground)]">
+                      Can&apos;t be completed: this reel is no longer on {i?.platform === "tiktok" ? "TikTok" : "Instagram"}. Import its folder if you still have the video.
+                    </p>
+                  )}
+                  {!e.unavailable && !canUpdate(e) && miss.length > 0 && (
+                    <p className="mt-1 text-[11px] text-[var(--muted-foreground)]">
+                      Can&apos;t be completed: no saved video and no link. Import its folder with the video to add the rest.
                     </p>
                   )}
                   {notes && notes.length > 0 && (

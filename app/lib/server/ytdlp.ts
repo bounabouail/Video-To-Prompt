@@ -135,6 +135,11 @@ function friendlyYtDlpError(stderr: string, url: string): string {
     );
   }
   if (/private/i.test(err)) return `This post is private. (${url})`;
+  // With a login, Instagram answers 400 for a reel that was deleted or hidden by its owner (checked: the same
+  // request works for reels that are up, and gallery-dl gets the same 400).
+  if (/instagram/i.test(url) && /HTTP Error 400/i.test(err)) {
+    return `This reel is no longer available on Instagram (deleted, or hidden by its owner). (${url})`;
+  }
   if (/unable to extract|impersonat/i.test(err) && /tiktok/i.test(url)) {
     return `TikTok blocked the request. Updating yt-dlp usually fixes it: python -m pip install -U "yt-dlp[default,curl-cffi]". Details: ${err}`;
   }

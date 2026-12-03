@@ -8,6 +8,37 @@ import { detectPlatform, idFromUrl, type AudioAnalysis, type ListedReel, type On
 import { applyTextStyles, fillMissingStyles } from "./text-style";
 
 /**
+ * fetch() to this app's own server, surviving the server being briefly away (restarted after an update, or a
+ * connection dropped during a long request): on a network error it waits until the server answers again (up to
+ * about 2 minutes) and retries, twice at most. A stopped run (aborted signal) is never retried.
+ */
+async function localFetch(input: string, init: RequestInit & { signal?: AbortSignal }): Promise<Response> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fetch(input, init);
+    } catch (err) {
+      if (init.signal?.aborted || isAbortError(err) || attempt >= 2) {
+        if (!init.signal?.aborted && !isAbortError(err)) {
+          throw new Error("The app's local server didn't answer (it may have been restarting). Click Update again to retry.");
+        }
+        throw err;
+      }
+      const until = Date.now() + 120_000;
+      for (;;) {
+        await new Promise((r) => setTimeout(r, 2000));
+        if (init.signal?.aborted) throw err;
+        try {
+          if ((await fetch("/", { method: "HEAD", cache: "no-store" })).ok) break;
+        } catch {
+          // still away
+        }
+        if (Date.now() > until) break;
+      }
+    }
+  }
+}
+
+/**
  * Every reel of an Instagram account, with views / likes / comment counts, via the local /api/account-reels route.
  * `onReels` gets each batch as it arrives (12 per Instagram request). Resolves with the total, or throws.
  */
@@ -57,7 +88,7 @@ export async function fetchAccountStats(
   username: string,
   signal: AbortSignal,
 ): Promise<{ followers?: number; postsCount?: number; latestPostDate?: string }> {
-  const res = await fetch("/api/profile", {
+  const res = await localFetch("/api/profile", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ username }),
@@ -84,7 +115,7 @@ export function decodeReelInfo(header: string | null): ReelInfo | undefined {
 
 /** Voice, music and sound effects via the local /api/audio route (PANNs + faster-whisper + librosa, offline). */
 export async function readAudio(file: File, signal: AbortSignal): Promise<AudioAnalysis> {
-  const res = await fetch("/api/audio", { method: "POST", body: file, signal });
+  const res = await localFetch("/api/audio", { method: "POST", body: file, signal });
   const body = await res.json().catch(() => ({}));
   if (res.status === 404 || res.status === 405) throw new Error("needs the app running on your computer");
   if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
@@ -100,7 +131,7 @@ export async function readOnScreen(
   keys: string[],
   signal: AbortSignal,
 ): Promise<{ segments: OnScreenSegment[]; shots?: Shot[] }> {
-  const res = await fetch("/api/ocr", { method: "POST", body: file, signal });
+  const res = await localFetch("/api/ocr", { method: "POST", body: file, signal });
   const body = await res.json().catch(() => ({}));
   if (res.status === 404 || res.status === 405) throw new Error("needs the app running on your computer (pnpm dev)");
   if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
@@ -117,7 +148,7 @@ export async function readOnScreen(
 
 /** Downloads a TikTok / Instagram reel through the app's local /api/reel route (yt-dlp). */
 export async function fetchReel(url: string, signal: AbortSignal): Promise<{ file: File; info?: ReelInfo }> {
-  const res = await fetch("/api/reel", {
+  const res = await localFetch("/api/reel", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ url }),
@@ -143,7 +174,7 @@ export async function fetchReel(url: string, signal: AbortSignal): Promise<{ fil
 
 /** The same video without audio (for Gemma), made by ffmpeg through the local /api/video-only route. */
 export async function muteVideo(file: File, signal: AbortSignal): Promise<File> {
-  const res = await fetch("/api/video-only", { method: "POST", body: file, signal });
+  const res = await localFetch("/api/video-only", { method: "POST", body: file, signal });
   if (!res.ok) {
     const msg = (await res.json().catch(() => ({}))).error ?? `HTTP ${res.status}`;
     // status 404 → treated as "model not available here", so the fallback skips Gemma and moves on.
@@ -154,7 +185,7 @@ export async function muteVideo(file: File, signal: AbortSignal): Promise<File> 
 
 /** A reel's current details without downloading it (local /api/reel-info route). */
 export async function fetchReelDetails(url: string, signal: AbortSignal): Promise<ReelInfo> {
-  const res = await fetch("/api/reel-info", {
+  const res = await localFetch("/api/reel-info", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ url }),
