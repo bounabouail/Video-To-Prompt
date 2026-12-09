@@ -69,13 +69,13 @@ export function instagramCookiesFile(): string | null {
  * login when one is set up — YTDLP_COOKIES_FROM_BROWSER=firefox, or the Instagram cookies.txt. yt-dlp rewrites the
  * cookie file it is given, so each run gets its own copy (two reels at once would otherwise clash).
  */
-function loginArgs(url: string): { args: string[]; cleanup: () => void } {
+function loginArgs(url: string, useLogin = true): { args: string[]; cleanup: () => void; usedLogin: boolean } {
   const args: string[] = [];
   let cleanup = () => {};
   const plugins = path.join(projectRoot(), "scripts", "ytdlp-plugins");
   if (fs.existsSync(plugins)) args.push("--plugin-dirs", plugins);
-  const browser = process.env.YTDLP_COOKIES_FROM_BROWSER?.trim();
-  const file = /instagram\.com/i.test(url) ? instagramCookiesFile() : null;
+  const browser = useLogin ? process.env.YTDLP_COOKIES_FROM_BROWSER?.trim() : undefined;
+  const file = useLogin && /instagram\.com/i.test(url) ? instagramCookiesFile() : null;
   if (browser) {
     args.push("--cookies-from-browser", browser);
   } else if (file) {
@@ -84,7 +84,39 @@ function loginArgs(url: string): { args: string[]; cleanup: () => void } {
     args.push("--cookies", copy);
     cleanup = () => fs.rmSync(copy, { force: true });
   }
-  return { args, cleanup };
+  return { args, cleanup, usedLogin: !!(browser || file) };
+}
+
+/**
+ * Instagram sometimes refuses the saved login for a while (HTTP 401 "Please wait a few minutes before you try
+ * again", or 403) while the same reel still downloads for a logged-out visitor. Then the run is repeated without
+ * the login (no view count, everything else the same), and the login is left alone for 15 minutes so it isn't
+ * flagged further.
+ */
+const LOGIN_PAUSE_MS = 15 * 60_000;
+let loginPausedUntil = 0;
+
+function loginRefused(stderr: string): boolean {
+  return /HTTP Error 40[13]|Please wait a few minutes|checkpoint_required|login_required/i.test(stderr);
+}
+
+/** Runs yt-dlp with the login when there is one, falling back to no login when Instagram refuses it. */
+async function runYtDlp(url: string, buildArgs: (login: string[]) => string[], signal?: AbortSignal): Promise<RunResult> {
+  const cmd = await findYtDlp();
+  const attempt = async (useLogin: boolean) => {
+    const login = loginArgs(url, useLogin);
+    const r = await siteLimiter(siteOf(url))
+      .run(() => runWithNetworkRetry(cmd, buildArgs(login.args), signal))
+      .finally(login.cleanup);
+    return { r, usedLogin: login.usedLogin };
+  };
+  const first = await attempt(Date.now() >= loginPausedUntil);
+  if (first.r.code === 0 || signal?.aborted || !first.usedLogin || !/instagram\.com/i.test(url) || !loginRefused(first.r.stderr)) {
+    return first.r;
+  }
+  loginPausedUntil = Date.now() + LOGIN_PAUSE_MS;
+  console.warn("[ytdlp] Instagram refused the saved login; retrying without it (views unavailable for 15 minutes).");
+  return (await attempt(false)).r;
 }
 
 let cachedCmd: string[] | null = null;
@@ -132,6 +164,12 @@ function friendlyYtDlpError(stderr: string, url: string): string {
     return (
       "Instagram didn't show this reel to a logged-out visitor (it may be age-restricted or limited, or Instagram is " +
       "rate-limiting). Try again later, or add your Instagram login as instagram-cookies.txt in the project folder (see README)."
+    );
+  }
+  if (/instagram/i.test(url) && /HTTP Error 401|Please wait a few minutes/i.test(stderr)) {
+    return (
+      "Instagram is asking to wait a few minutes (too many requests from this login or connection). " +
+      `Wait 10–15 minutes, then click Update again. (${url})`
     );
   }
   if (/private/i.test(err)) return `This post is private. (${url})`;
@@ -197,11 +235,7 @@ export function toReelInfo(d: Record<string, unknown>, inputUrl: string): ReelIn
 /** Public stats only — no download. */
 export async function fetchReelInfo(url: string, signal?: AbortSignal): Promise<ReelInfo> {
   if (!isAllowedReelUrl(url)) throw new Error(`Not a TikTok or Instagram link: ${url}`);
-  const cmd = await findYtDlp();
-  const login = loginArgs(url);
-  const r = await siteLimiter(siteOf(url))
-    .run(() => runWithNetworkRetry(cmd, [...login.args, "-J", "--skip-download", "--no-playlist", "--no-progress", "--", url], signal))
-    .finally(login.cleanup);
+  const r = await runYtDlp(url, (login) => [...login, "-J", "--skip-download", "--no-playlist", "--no-progress", "--", url], signal);
   if (r.code !== 0) throw new Error(friendlyYtDlpError(r.stderr, url));
   return toReelInfo(JSON.parse(r.stdout), url);
 }
@@ -213,11 +247,9 @@ export async function downloadReel(
   signal?: AbortSignal,
 ): Promise<{ info: ReelInfo; filePath: string }> {
   if (!isAllowedReelUrl(url)) throw new Error(`Not a TikTok or Instagram link: ${url}`);
-  const cmd = await findYtDlp();
   fs.mkdirSync(outDir, { recursive: true });
-  const login = loginArgs(url);
-  const args = [
-    ...login.args,
+  const args = (login: string[]) => [
+    ...login,
     "--no-playlist",
     "--no-progress",
     "--write-info-json",
@@ -229,9 +261,7 @@ export async function downloadReel(
     "--print", "after_move:filepath",
     "--", url,
   ];
-  const r = await siteLimiter(siteOf(url))
-    .run(() => runWithNetworkRetry(cmd, args, signal))
-    .finally(login.cleanup);
+  const r = await runYtDlp(url, args, signal);
   if (signal?.aborted) throw new DOMException("Stopped", "AbortError");
   if (r.code !== 0) throw new Error(friendlyYtDlpError(r.stderr, url));
   const filePath = r.stdout.trim().split(/\r?\n/).filter(Boolean).pop();
